@@ -1,5 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react'
 import * as THREE from 'three'
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 
 export type AimMode = 'static' | 'moving' | 'precision'
 export type AimState = 'idle' | 'playing' | 'paused' | 'finished'
@@ -19,9 +20,15 @@ export interface AimStats {
   combo: number
   bestCombo: number
   timeLeft: number
+  ammo: number
+  magSize: number
+  reloading: boolean
+  reloadProgress: number
+  ads: boolean
 }
 
-export interface AimResult extends AimStats {
+export interface AimResult
+  extends Omit<AimStats, 'ammo' | 'magSize' | 'reloading' | 'reloadProgress' | 'ads'> {
   avgReaction: number
   missed: number
 }
@@ -56,7 +63,11 @@ const MODES: Record<AimMode, ModeConfig> = {
   precision: { radius: 0.34, lifetime: 2.7, maxActive: 6, spawnInterval: 0.46, moving: false, color: 0xfb923c, core: 0xfff7ed },
 }
 
-const ROOM = { minX: -11.5, maxX: 11.5, minY: 0.9, maxY: 8.6, minZ: -30, maxZ: -11 }
+const ROOM = { minX: -10, maxX: 10, minY: 1.3, maxY: 6.4, minZ: -30, maxZ: -8 }
+// 玩家可活动范围（网格大厅）
+const ARENA = { minX: -12, maxX: 12, minZ: -31, maxZ: 4 }
+const MAG_SIZE = 12
+const RELOAD_TIME = 1.6
 
 const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v)
 const rand = (a: number, b: number) => a + Math.random() * (b - a)
@@ -67,7 +78,7 @@ type TargetKind = 'normal' | 'golden' | 'decoy'
 
 interface TargetData {
   group: THREE.Group
-  mesh: THREE.Mesh
+  face: THREE.Mesh
   base: THREE.Vector3
   axis: 'x' | 'y'
   amp: number
@@ -76,24 +87,66 @@ interface TargetData {
   born: number
   expireAt: number
   radius: number
-  ring: THREE.Mesh
   kind: TargetKind
 }
 
-// ---------------- 音效（WebAudio 合成，无外部资源） ----------------
+// ---------------- 音效（WebAudio 实时合成，无外部素材） ----------------
 class Sfx {
   private ctx: AudioContext | null = null
   private noise: AudioBuffer | null = null
+  private master: GainNode | null = null
+  private shaper: WaveShaperNode | null = null
+  private reverb: ConvolverNode | null = null
 
   ensure() {
     if (!this.ctx) {
       try {
-        this.ctx = new AudioContext()
-        const len = Math.floor(this.ctx.sampleRate * 0.12)
-        const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate)
-        const d = buf.getChannelData(0)
-        for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len)
+        const ctx = new AudioContext()
+        this.ctx = ctx
+
+        const len = Math.floor(ctx.sampleRate * 0.5)
+        const buf = ctx.createBuffer(1, len, ctx.sampleRate)
+        const data = buf.getChannelData(0)
+        for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1
         this.noise = buf
+
+        const master = ctx.createGain()
+        master.gain.value = 0.95
+        const comp = ctx.createDynamicsCompressor()
+        comp.threshold.value = -14
+        comp.knee.value = 10
+        comp.ratio.value = 3.5
+        comp.attack.value = 0.004
+        comp.release.value = 0.16
+        master.connect(comp).connect(ctx.destination)
+        this.master = master
+
+        // 轻度饱和：给枪声增加冲击力和"厚度"
+        const shaper = ctx.createWaveShaper()
+        const curve = new Float32Array(1024)
+        for (let i = 0; i < 1024; i++) {
+          const x = (i / 1023) * 2 - 1
+          curve[i] = Math.tanh(x * 2.6)
+        }
+        shaper.curve = curve
+        shaper.oversample = '2x'
+        shaper.connect(master)
+        this.shaper = shaper
+
+        // 短促的室内混响，让枪声有空间感
+        const irLen = Math.floor(ctx.sampleRate * 0.22)
+        const ir = ctx.createBuffer(2, irLen, ctx.sampleRate)
+        for (let ch = 0; ch < 2; ch++) {
+          const d = ir.getChannelData(ch)
+          for (let i = 0; i < irLen; i++) {
+            const k = 1 - i / irLen
+            d[i] = (Math.random() * 2 - 1) * k * k * k * 0.7
+          }
+        }
+        const conv = ctx.createConvolver()
+        conv.buffer = ir
+        conv.connect(master)
+        this.reverb = conv
       } catch {
         return
       }
@@ -101,85 +154,150 @@ class Sfx {
     if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => undefined)
   }
 
-  shoot() {
-    const ctx = this.ctx
-    if (!ctx || !this.noise) return
-    const now = ctx.currentTime
-    // 消音器：短促的高频气流声，没有低频爆响
-    const src = ctx.createBufferSource()
-    src.buffer = this.noise
-    const bp = ctx.createBiquadFilter()
-    bp.type = 'bandpass'
-    bp.frequency.value = 2200
-    bp.Q.value = 0.9
-    const gain = ctx.createGain()
-    gain.gain.setValueAtTime(0.14, now)
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055)
-    src.connect(bp).connect(gain).connect(ctx.destination)
-    src.start(now)
-    src.stop(now + 0.07)
+  private get ready() {
+    return !!(this.ctx && this.noise && this.master)
+  }
 
-    // 套筒/击锤的机械声
-    const click = ctx.createOscillator()
-    click.type = 'square'
-    click.frequency.value = 1800
-    const cg = ctx.createGain()
-    cg.gain.setValueAtTime(0.04, now)
-    cg.gain.exponentialRampToValueAtTime(0.001, now + 0.02)
-    click.connect(cg).connect(ctx.destination)
-    click.start(now)
-    click.stop(now + 0.025)
+  /** 噪声脉冲：枪口气流、机械刮擦、脚步 */
+  private burst(
+    t: number,
+    dur: number,
+    type: BiquadFilterType,
+    freq: number,
+    q: number,
+    gain: number,
+    wet = 0.22
+  ) {
+    const ctx = this.ctx!
+    const src = ctx.createBufferSource()
+    src.buffer = this.noise!
+    src.playbackRate.value = rand(0.92, 1.08)
+    const filt = ctx.createBiquadFilter()
+    filt.type = type
+    filt.frequency.value = freq
+    filt.Q.value = q
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(gain, t)
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur)
+    src.connect(filt).connect(g)
+    g.connect(this.shaper ?? this.master!)
+    if (this.reverb) {
+      const send = ctx.createGain()
+      send.gain.value = wet
+      g.connect(send).connect(this.reverb)
+    }
+    src.start(t, Math.random() * 0.25, dur + 0.03)
+  }
+
+  /** 音调脉冲：低频冲击、金属咔哒、提示音 */
+  private tone(
+    t: number,
+    type: OscillatorType,
+    f0: number,
+    f1: number,
+    dur: number,
+    gain: number,
+    wet = 0.12
+  ) {
+    const ctx = this.ctx!
+    const osc = ctx.createOscillator()
+    osc.type = type
+    osc.frequency.setValueAtTime(f0, t)
+    osc.frequency.exponentialRampToValueAtTime(Math.max(18, f1), t + dur)
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(gain, t)
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur)
+    osc.connect(g)
+    g.connect(this.shaper ?? this.master!)
+    if (this.reverb) {
+      const send = ctx.createGain()
+      send.gain.value = wet
+      g.connect(send).connect(this.reverb)
+    }
+    osc.start(t)
+    osc.stop(t + dur + 0.02)
+  }
+
+  /** 消音手枪：有力的低频闷响 + 枪口气流 + 机械回弹 + 室内尾音 */
+  shoot() {
+    if (!this.ready) return
+    const now = this.ctx!.currentTime + 0.001
+    // 低频冲击：消音器也会有的"闷响"，是力量感的主要来源
+    this.tone(now, 'sine', 150, 38, 0.17, 0.6, 0.25)
+    this.tone(now + 0.004, 'triangle', 95, 45, 0.12, 0.28, 0.2)
+    // 枪口气流主体
+    this.burst(now, 0.11, 'bandpass', 420, 0.7, 0.5, 0.3)
+    this.burst(now + 0.002, 0.075, 'bandpass', 1300, 0.8, 0.42, 0.25)
+    // 消音器的高频泄压
+    this.burst(now + 0.006, 0.04, 'highpass', 3600, 0.7, 0.22, 0.15)
+    // 击锤 / 套筒机械声
+    this.tone(now + 0.01, 'square', 2400, 900, 0.03, 0.07, 0.1)
+    this.burst(now + 0.05, 0.045, 'bandpass', 2600, 2, 0.08, 0.18)
+  }
+
+  /** 空仓击锤声 */
+  empty() {
+    if (!this.ready) return
+    const now = this.ctx!.currentTime + 0.001
+    this.tone(now, 'square', 2600, 1700, 0.018, 0.045, 0.05)
+    this.burst(now, 0.03, 'bandpass', 2800, 2, 0.09, 0.05)
+  }
+
+  /** 按下弹匣释放钮 */
+  magOut() {
+    if (!this.ready) return
+    const now = this.ctx!.currentTime + 0.001
+    this.tone(now, 'square', 1800, 1200, 0.02, 0.04, 0.04)
+    this.burst(now + 0.01, 0.1, 'bandpass', 1150, 1.2, 0.1, 0.1)
+    this.burst(now + 0.08, 0.09, 'lowpass', 700, 0.8, 0.06, 0.08)
+  }
+
+  /** 弹匣插入 */
+  magIn() {
+    if (!this.ready) return
+    const now = this.ctx!.currentTime + 0.001
+    this.tone(now, 'sine', 170, 72, 0.09, 0.16, 0.14)
+    this.burst(now, 0.05, 'bandpass', 1900, 1.4, 0.12, 0.12)
+    this.tone(now + 0.045, 'square', 1500, 950, 0.025, 0.05, 0.05)
+  }
+
+  /** 拉套筒上膛 */
+  rack() {
+    if (!this.ready) return
+    const now = this.ctx!.currentTime + 0.001
+    this.burst(now, 0.045, 'bandpass', 2300, 1.4, 0.16, 0.12)
+    this.tone(now + 0.01, 'square', 2100, 900, 0.03, 0.05, 0.06)
+    this.burst(now + 0.13, 0.05, 'bandpass', 2700, 1.8, 0.14, 0.12)
+    this.tone(now + 0.14, 'square', 1700, 800, 0.028, 0.045, 0.06)
   }
 
   penalty() {
-    const ctx = this.ctx
-    if (!ctx) return
-    const now = ctx.currentTime
-    const osc = ctx.createOscillator()
-    osc.type = 'sawtooth'
-    osc.frequency.setValueAtTime(240, now)
-    osc.frequency.exponentialRampToValueAtTime(80, now + 0.18)
-    const g = ctx.createGain()
-    g.gain.setValueAtTime(0.13, now)
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.2)
-    osc.connect(g).connect(ctx.destination)
-    osc.start(now)
-    osc.stop(now + 0.21)
+    if (!this.ready) return
+    const now = this.ctx!.currentTime + 0.001
+    this.tone(now, 'sawtooth', 240, 78, 0.19, 0.12, 0.1)
   }
 
+  /** 命中钢靶的金属声 */
   hit(perfect: boolean) {
-    const ctx = this.ctx
-    if (!ctx) return
-    const now = ctx.currentTime
-    const osc = ctx.createOscillator()
-    osc.type = 'sine'
-    osc.frequency.setValueAtTime(perfect ? 1420 : 920, now)
-    osc.frequency.exponentialRampToValueAtTime(perfect ? 1900 : 1160, now + 0.06)
-    const g = ctx.createGain()
-    g.gain.setValueAtTime(0.2, now)
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.13)
-    osc.connect(g).connect(ctx.destination)
-    osc.start(now)
-    osc.stop(now + 0.14)
+    if (!this.ready) return
+    const now = this.ctx!.currentTime + 0.001
+    this.tone(now, 'sine', perfect ? 1760 : 1240, perfect ? 1760 : 1240, 0.16, 0.16, 0.3)
+    this.tone(now + 0.004, 'sine', perfect ? 2640 : 1860, perfect ? 2640 : 1860, 0.09, 0.07, 0.2)
+    this.burst(now, 0.03, 'highpass', 4200, 0.7, 0.08, 0.15)
   }
 
   finish() {
-    const ctx = this.ctx
-    if (!ctx) return
-    const now = ctx.currentTime
-    ;[660, 880, 1180].forEach((f, i) => {
-      const osc = ctx.createOscillator()
-      osc.type = 'sine'
-      osc.frequency.value = f
-      const g = ctx.createGain()
-      const t = now + i * 0.11
-      g.gain.setValueAtTime(0.0001, t)
-      g.gain.exponentialRampToValueAtTime(0.16, t + 0.015)
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22)
-      osc.connect(g).connect(ctx.destination)
-      osc.start(t)
-      osc.stop(t + 0.24)
-    })
+    if (!this.ready) return
+    const now = this.ctx!.currentTime + 0.001
+    ;[660, 880, 1180].forEach((f, i) => this.tone(now + i * 0.11, 'sine', f, f, 0.22, 0.11, 0.2))
+  }
+
+  /** 脚步 */
+  step() {
+    if (!this.ready) return
+    const now = this.ctx!.currentTime + 0.001
+    this.burst(now, 0.06, 'lowpass', 380, 0.8, 0.05, 0.06)
+    this.tone(now, 'sine', 96, 58, 0.07, 0.05, 0.05)
   }
 }
 
@@ -324,23 +442,42 @@ class AimGame {
   private readonly geos: THREE.BufferGeometry[] = []
   private readonly mats: THREE.Material[] = []
   private readonly textures: THREE.Texture[] = []
-  private readonly sphereGeo = new THREE.SphereGeometry(1, 20, 16)
-  private readonly ringGeo = new THREE.TorusGeometry(1.25, 0.045, 8, 28)
-  private readonly coreGeo = new THREE.SphereGeometry(0.32, 12, 10)
-  private targetMat!: THREE.MeshStandardMaterial
-  private coreMat!: THREE.MeshBasicMaterial
-  private ringMat!: THREE.MeshBasicMaterial
-  private goldenMat!: THREE.MeshStandardMaterial
-  private goldenRingMat!: THREE.MeshBasicMaterial
-  private decoyMat!: THREE.MeshStandardMaterial
-  private decoyRingMat!: THREE.MeshBasicMaterial
+  private readonly plateGeo = new THREE.CylinderGeometry(1, 1, 0.09, 44, 1, false)
+  private readonly rimGeo = new THREE.TorusGeometry(1, 0.05, 6, 44)
+  private readonly bossGeo = new THREE.CylinderGeometry(0.09, 0.09, 0.07, 20)
+  private readonly targetSideMat: THREE.MeshStandardMaterial
+  private readonly targetBackMat: THREE.MeshStandardMaterial
+  private readonly targetCapMats: Partial<Record<TargetKind, THREE.MeshStandardMaterial>> = {}
+  private readonly targetBossMats: Partial<Record<TargetKind, THREE.MeshBasicMaterial>> = {}
+  private readonly targetTextures: Partial<Record<TargetKind, THREE.CanvasTexture>> = {}
   private readonly glowMat: THREE.SpriteMaterial
   private readonly gun: THREE.Group
   private readonly muzzle: THREE.Mesh
   private readonly muzzleLight: THREE.PointLight
+  private proceduralGun: THREE.Group | null = null
+  private gunLoading = false
+  private gunMixer: THREE.AnimationMixer | null = null
+  private gunClips: Record<string, THREE.AnimationClip> = {}
+  private sight: THREE.Group | null = null
+  private dotSprite: THREE.Sprite | null = null
+  private sightY = 0.115
+
+  // 玩家移动
+  private readonly keys = new Set<string>()
+  private readonly playerPos = new THREE.Vector3(0, 1.7, 0)
+  private walkPhase = 0
+  private stepTimer = 0
+  private strafeLean = 0
+
+  // 弹药 / 换弹
+  private ammo = MAG_SIZE
+  private reloading = false
+  private reloadT = 0
+  private reloadStage = 0
 
   // 输入绑定（用于 dispose）
   private readonly onKeyDown: (e: KeyboardEvent) => void
+  private readonly onKeyUp: (e: KeyboardEvent) => void
   private readonly onMouseMove: (e: MouseEvent) => void
   private readonly onMouseDown: (e: MouseEvent) => void
   private readonly onMouseUp: (e: MouseEvent) => void
@@ -369,48 +506,11 @@ class AimGame {
 
     this.particles = new AimParticles(this.scene)
 
-    // 目标材质（每次开局的模式颜色会重新设置）
-    this.targetMat = new THREE.MeshStandardMaterial({
-      color: 0x22d3ee,
-      emissive: 0x0ea5e9,
-      emissiveIntensity: 1.1,
-      roughness: 0.25,
-      metalness: 0.35,
-      transparent: true,
-      opacity: 0.92,
-    })
-    this.coreMat = new THREE.MeshBasicMaterial({ color: 0xecfeff })
-    this.ringMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.55 })
-    this.goldenMat = new THREE.MeshStandardMaterial({
-      color: 0xffd54a,
-      emissive: 0xffa000,
-      emissiveIntensity: 1.35,
-      roughness: 0.2,
-      metalness: 0.7,
-      transparent: true,
-      opacity: 0.95,
-    })
-    this.goldenRingMat = new THREE.MeshBasicMaterial({ color: 0xffe066, transparent: true, opacity: 0.75 })
-    this.decoyMat = new THREE.MeshStandardMaterial({
-      color: 0xef4444,
-      emissive: 0xb91c1c,
-      emissiveIntensity: 1.15,
-      roughness: 0.3,
-      metalness: 0.3,
-      transparent: true,
-      opacity: 0.92,
-    })
-    this.decoyRingMat = new THREE.MeshBasicMaterial({ color: 0xfca5a5, transparent: true, opacity: 0.6 })
-    this.mats.push(
-      this.targetMat,
-      this.coreMat,
-      this.ringMat,
-      this.goldenMat,
-      this.goldenRingMat,
-      this.decoyMat,
-      this.decoyRingMat
-    )
-    this.geos.push(this.sphereGeo, this.ringGeo, this.coreGeo)
+    // 靶体材质（靶面贴图在每局开始时按模式配色重建）
+    this.targetSideMat = new THREE.MeshStandardMaterial({ color: 0x2a3542, roughness: 0.55, metalness: 0.7 })
+    this.targetBackMat = new THREE.MeshStandardMaterial({ color: 0x1a222c, roughness: 0.82, metalness: 0.45 })
+    this.mats.push(this.targetSideMat, this.targetBackMat)
+    this.geos.push(this.plateGeo, this.rimGeo, this.bossGeo)
 
     // 目标外发光
     const glowCanvas = document.createElement('canvas')
@@ -435,7 +535,7 @@ class AimGame {
     })
     this.mats.push(this.glowMat)
 
-    this.setupRoom()
+    this.setupEnvironment()
     this.gun = this.createGun()
     this.camera.add(this.gun)
     this.scene.add(this.camera)
@@ -447,6 +547,11 @@ class AimGame {
     this.muzzleLight = new THREE.PointLight(0xffd9a0, 0, 8, 2)
     this.muzzleLight.position.set(0, 0.055, -0.72)
     this.gun.add(this.muzzleLight)
+    // 红点瞄准镜（程序化枪械与外部模型共用）
+    this.sight = this.createSight()
+    this.gun.add(this.sight)
+    this.placeSight(0.1125, -0.03)
+    this.loadGunModel()
 
     // 输入
     this.onMouseMove = (e) => this.handleMouseMove(e)
@@ -454,8 +559,19 @@ class AimGame {
     this.onMouseUp = (e) => this.handleMouseUp(e)
     this.onLockChange = () => this.handleLockChange()
     this.onContextMenu = (e) => e.preventDefault()
+    this.onKeyUp = (e) => {
+      this.keys.delete(e.key.toLowerCase())
+    }
     this.onKeyDown = (e) => {
-      if (e.key === 'Escape' && this.state === 'playing') {
+      const key = e.key.toLowerCase()
+      if (this.state === 'playing') {
+        this.keys.add(key)
+        if (key === ' ' || key.startsWith('arrow')) e.preventDefault()
+        if (key === 'r') this.startReload()
+      }
+      if (key === 'escape' && this.state === 'playing') {
+        this.keys.clear()
+        this.ads = false
         if (document.pointerLockElement === this.renderer.domElement) document.exitPointerLock?.()
         this.state = 'paused'
         this.cb.onState('paused')
@@ -467,6 +583,7 @@ class AimGame {
     document.addEventListener('pointerlockchange', this.onLockChange)
     this.renderer.domElement.addEventListener('contextmenu', this.onContextMenu)
     window.addEventListener('keydown', this.onKeyDown)
+    window.addEventListener('keyup', this.onKeyUp)
 
     this.resizeObserver = new ResizeObserver(() => this.onResize())
     this.resizeObserver.observe(this.container)
@@ -476,85 +593,99 @@ class AimGame {
     this.raf = requestAnimationFrame(this.loop)
   }
 
-  // -------- 场景 --------
-  private setupRoom() {
-    this.scene.background = new THREE.Color(0x05070f)
-    this.scene.fog = new THREE.FogExp2(0x05070f, 0.014)
+  // -------- 场景：纯网格 + 几盏灯 --------
+  private setupEnvironment() {
+    this.scene.background = new THREE.Color(0x03060c)
+    this.scene.fog = new THREE.FogExp2(0x03060c, 0.013)
 
-    this.scene.add(new THREE.AmbientLight(0x556677, 1.1))
-    const key = new THREE.DirectionalLight(0xffffff, 1.5)
-    key.position.set(6, 14, 10)
-    this.scene.add(key)
-    const fill = new THREE.PointLight(0x38bdf8, 40, 45, 2)
-    fill.position.set(0, 7, -14)
-    this.scene.add(fill)
+    // 只保留几盏灯作为光源
+    this.scene.add(new THREE.HemisphereLight(0x9fc6ff, 0x070c14, 0.5))
 
-    const floorMat = new THREE.MeshStandardMaterial({ color: 0x0b1220, roughness: 0.9, metalness: 0.3 })
-    this.mats.push(floorMat)
-    const floor = new THREE.Mesh(new THREE.PlaneGeometry(26, 52), floorMat)
-    this.geos.push(floor.geometry)
+    const key = new THREE.SpotLight(0xeaf6ff, 900, 90, Math.PI / 5, 0.6, 1.6)
+    key.position.set(0, 18, -10)
+    key.target.position.set(0, 1.6, -24)
+    this.scene.add(key, key.target)
+
+    const lampL = new THREE.PointLight(0x38bdf8, 160, 40, 2)
+    lampL.position.set(-10, 7, -10)
+    const lampR = new THREE.PointLight(0xf472b6, 140, 40, 2)
+    lampR.position.set(10, 7, -10)
+    this.scene.add(lampL, lampR)
+
+    // 灯具本体：发光球 + 吊杆
+    const bulbCyan = new THREE.MeshBasicMaterial({ color: 0x8be9ff })
+    const bulbPink = new THREE.MeshBasicMaterial({ color: 0xffa6d5 })
+    const stemMat = new THREE.MeshBasicMaterial({ color: 0x1c2b3a })
+    this.mats.push(bulbCyan, bulbPink, stemMat)
+    const bulbGeo = new THREE.SphereGeometry(0.16, 16, 12)
+    const stemGeo = new THREE.CylinderGeometry(0.02, 0.02, 1.8, 8)
+    this.geos.push(bulbGeo, stemGeo)
+    const addLamp = (x: number, y: number, z: number, mat: THREE.Material) => {
+      const bulb = new THREE.Mesh(bulbGeo, mat)
+      bulb.position.set(x, y, z)
+      const stem = new THREE.Mesh(stemGeo, stemMat)
+      stem.position.set(x, y + 0.9, z)
+      this.scene.add(bulb, stem)
+    }
+    addLamp(lampL.position.x, lampL.position.y, lampL.position.z, bulbCyan)
+    addLamp(lampR.position.x, lampR.position.y, lampR.position.z, bulbPink)
+    addLamp(0, 11, -22, bulbCyan)
+
+    // 灰色网格墙体（不透明，网格纹理贴图而不是半透明线框）
+    const gridCanvas = document.createElement('canvas')
+    gridCanvas.width = gridCanvas.height = 128
+    const gctx = gridCanvas.getContext('2d')!
+    gctx.fillStyle = '#6f7884'
+    gctx.fillRect(0, 0, 128, 128)
+    gctx.strokeStyle = '#5b646f'
+    gctx.lineWidth = 2
+    for (let i = 0; i <= 128; i += 32) {
+      gctx.beginPath()
+      gctx.moveTo(i, 0)
+      gctx.lineTo(i, 128)
+      gctx.stroke()
+      gctx.beginPath()
+      gctx.moveTo(0, i)
+      gctx.lineTo(128, i)
+      gctx.stroke()
+    }
+    gctx.strokeStyle = '#49515b'
+    gctx.lineWidth = 3
+    gctx.strokeRect(1.5, 1.5, 125, 125)
+
+    const makeWall = (w: number, h: number, repeatX: number, repeatY: number) => {
+      const tex = new THREE.CanvasTexture(gridCanvas)
+      tex.colorSpace = THREE.SRGBColorSpace
+      tex.wrapS = THREE.RepeatWrapping
+      tex.wrapT = THREE.RepeatWrapping
+      tex.repeat.set(repeatX, repeatY)
+      this.textures.push(tex)
+      const mat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.94, metalness: 0.04 })
+      this.mats.push(mat)
+      const geo = new THREE.PlaneGeometry(w, h)
+      this.geos.push(geo)
+      return new THREE.Mesh(geo, mat)
+    }
+
+    const floor = makeWall(80, 64, 40, 32)
     floor.rotation.x = -Math.PI / 2
-    floor.position.z = -13
+    floor.position.set(0, 0, -14)
     this.scene.add(floor)
 
-    const grid = new THREE.GridHelper(52, 52, 0x22d3ee, 0x12324a)
-    ;(grid.material as THREE.Material).transparent = true
-    ;(grid.material as THREE.Material).opacity = 0.28
-    ;(grid.material as THREE.Material).depthWrite = false
-    this.mats.push(grid.material as THREE.Material)
-    grid.position.set(0, 0.01, -13)
-    this.scene.add(grid)
+    const ceiling = makeWall(80, 64, 40, 32)
+    ceiling.rotation.x = Math.PI / 2
+    ceiling.position.set(0, 12, -14)
+    this.scene.add(ceiling)
 
-    const wallMat = new THREE.MeshStandardMaterial({ color: 0x0d1726, roughness: 0.85, metalness: 0.2 })
-    const neonMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee })
-    const neonPink = new THREE.MeshBasicMaterial({ color: 0xf472b6 })
-    this.mats.push(wallMat, neonMat, neonPink)
+    const backWall = makeWall(80, 12, 40, 6)
+    backWall.position.set(0, 6, -40)
+    this.scene.add(backWall)
 
-    const wallGeo = new THREE.BoxGeometry(1, 1, 1)
-    this.geos.push(wallGeo)
-    const addBox = (
-      mat: THREE.Material,
-      w: number,
-      h: number,
-      d: number,
-      x: number,
-      y: number,
-      z: number
-    ) => {
-      const m = new THREE.Mesh(wallGeo, mat)
-      m.scale.set(w, h, d)
-      m.position.set(x, y, z)
-      this.scene.add(m)
-      return m
-    }
-
-    // 地面/墙面/天花板
-    addBox(wallMat, 26, 12, 1, 0, 6, -39)
-    addBox(wallMat, 1, 12, 52, -13, 6, -13)
-    addBox(wallMat, 1, 12, 52, 13, 6, -13)
-    addBox(wallMat, 26, 1, 52, 0, 11.5, -13)
-    addBox(wallMat, 26, 12, 1, 0, 6, 13)
-
-    // 霓虹灯条
-    addBox(neonMat, 0.12, 0.12, 50, -12.4, 1.1, -13)
-    addBox(neonPink, 0.12, 0.12, 50, 12.4, 1.1, -13)
-    addBox(neonMat, 0.12, 0.12, 50, -12.4, 10.4, -13)
-    addBox(neonPink, 0.12, 0.12, 50, 12.4, 10.4, -13)
-    for (let z = -34; z <= 4; z += 6) {
-      addBox(neonMat, 24, 0.07, 0.07, 0, 10.9, z)
-    }
-
-    // 后墙面板
-    for (let i = -2; i <= 2; i++) {
-      addBox(wallMat, 4.4, 6.5, 0.25, i * 4.8, 5.2, -38.4)
-      addBox(neonMat, 4.6, 0.06, 0.06, i * 4.8, 8.5, -38.25)
-      addBox(neonPink, 4.6, 0.06, 0.06, i * 4.8, 1.95, -38.25)
-    }
-
-    // 侧墙装饰
-    for (let z = -34; z <= 2; z += 8) {
-      addBox(neonMat, 0.08, 5.5, 0.08, -12.45, 4.5, z)
-      addBox(neonPink, 0.08, 5.5, 0.08, 12.45, 4.5, z)
+    for (const x of [-14, 14]) {
+      const side = makeWall(64, 12, 32, 6)
+      side.rotation.y = x < 0 ? Math.PI / 2 : -Math.PI / 2
+      side.position.set(x, 6, -14)
+      this.scene.add(side)
     }
   }
 
@@ -571,6 +702,11 @@ class AimGame {
     const accent = new THREE.MeshStandardMaterial({ color: 0x22d3ee, emissive: 0x22d3ee, emissiveIntensity: 1.2 })
     this.mats.push(slideMat, frameMat, gripMat, suppMat, sightMat, accent)
 
+    // 程序化枪身单独成组，外部模型加载完成后整体隐藏
+    const body = new THREE.Group()
+    g.add(body)
+    this.proceduralGun = body
+
     const box = (
       mat: THREE.Material,
       w: number,
@@ -585,7 +721,7 @@ class AimGame {
       this.geos.push(m.geometry)
       m.position.set(x, y, z)
       m.rotation.x = rx
-      g.add(m)
+      body.add(m)
       return m
     }
 
@@ -603,7 +739,7 @@ class AimGame {
     this.geos.push(guard.geometry)
     guard.rotation.set(Math.PI / 2, 0, 0)
     guard.position.set(0, -0.085, -0.015)
-    g.add(guard)
+    body.add(guard)
     box(frameMat, 0.018, 0.058, 0.014, 0, -0.072, 0.005)
 
     // 消音器
@@ -611,12 +747,12 @@ class AimGame {
     this.geos.push(suppressor.geometry)
     suppressor.rotation.x = Math.PI / 2
     suppressor.position.set(0, 0.055, -0.545)
-    g.add(suppressor)
+    body.add(suppressor)
     for (const z of [-0.42, -0.5, -0.66]) {
       const ring = new THREE.Mesh(new THREE.TorusGeometry(0.0535, 0.006, 6, 18), frameMat)
       this.geos.push(ring.geometry)
       ring.position.set(0, 0.055, z)
-      g.add(ring)
+      body.add(ring)
     }
 
     // 准星 / 照门
@@ -653,6 +789,153 @@ class AimGame {
     return g
   }
 
+  /** 红点瞄准镜：底座 + 支架 + 镜片 + 红点 */
+  private createSight(): THREE.Group {
+    const g = new THREE.Group()
+    const mountMat = new THREE.MeshStandardMaterial({ color: 0x1b2430, roughness: 0.42, metalness: 0.8 })
+    const glassMat = new THREE.MeshBasicMaterial({
+      color: 0x8fe9ff,
+      transparent: true,
+      opacity: 0.13,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    })
+    const dotMat = new THREE.SpriteMaterial({
+      map: this.makeDotTexture(),
+      color: 0xff2f2f,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: false,
+    })
+    this.mats.push(mountMat, glassMat, dotMat)
+
+    const base = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.016, 0.11), mountMat)
+    base.position.set(0, 0.008, 0)
+    const postL = new THREE.Mesh(new THREE.BoxGeometry(0.011, 0.058, 0.1), mountMat)
+    postL.position.set(-0.041, 0.044, 0)
+    const postR = new THREE.Mesh(postL.geometry, mountMat)
+    postR.position.set(0.041, 0.044, 0)
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.093, 0.012, 0.1), mountMat)
+    bridge.position.set(0, 0.079, 0)
+    const glass = new THREE.Mesh(new THREE.PlaneGeometry(0.062, 0.055), glassMat)
+    glass.position.set(0, 0.047, -0.006)
+
+    this.dotSprite = new THREE.Sprite(dotMat)
+    this.dotSprite.scale.setScalar(0.0075)
+    this.dotSprite.position.set(0, 0.047, -0.012)
+    this.dotSprite.visible = false
+
+    this.geos.push(base.geometry, postL.geometry, bridge.geometry, glass.geometry)
+    g.add(base, postL, postR, bridge, glass, this.dotSprite)
+    return g
+  }
+
+  /** 按枪身顶部高度与安装位置安放瞄具 */
+  private placeSight(topY: number, z: number) {
+    if (!this.sight) return
+    this.sight.position.set(0, topY + 0.004, z)
+    // 红点中心 = 镜组基准 + 红点局部高度，ADS 时用它把红点对到画面正中心
+    this.sightY = topY + 0.004 + 0.047
+  }
+
+  private makeDotTexture(): THREE.CanvasTexture {
+    const size = 128
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = size
+    const ctx = canvas.getContext('2d')!
+    const grd = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2)
+    grd.addColorStop(0, 'rgba(255,120,120,1)')
+    grd.addColorStop(0.1, 'rgba(255,40,40,1)')
+    grd.addColorStop(0.18, 'rgba(255,20,20,0.55)')
+    grd.addColorStop(0.34, 'rgba(255,0,0,0.12)')
+    grd.addColorStop(1, 'rgba(255,0,0,0)')
+    ctx.fillStyle = grd
+    ctx.fillRect(0, 0, size, size)
+    const tex = new THREE.CanvasTexture(canvas)
+    tex.colorSpace = THREE.SRGBColorSpace
+    this.textures.push(tex)
+    return tex
+  }
+
+  /** 加载免费枪械模型（3DAssets.dev FPS Weapons pack，CC0）并装配消音器 */
+  private loadGunModel() {
+    if (this.gunLoading) return
+    this.gunLoading = true
+    const loader = new GLTFLoader()
+    Promise.all([
+      loader.loadAsync('/models/ServicePistol.glb'),
+      loader.loadAsync('/models/Suppressor.glb'),
+    ])
+      .then(([pistol, suppressor]) => {
+        if (this.disposed) return
+
+        const pistolModel = pistol.scene
+        pistolModel.updateMatrixWorld(true)
+        const pbox = new THREE.Box3().setFromObject(pistolModel)
+
+        const suppModel = suppressor.scene
+        suppModel.updateMatrixWorld(true)
+        const sbox = new THREE.Box3().setFromObject(suppModel)
+        const suppLen = sbox.max.z - sbox.min.z
+        const suppDia = sbox.max.y - sbox.min.y
+        const suppCenter = new THREE.Vector3()
+        sbox.getCenter(suppCenter)
+
+        // 枪口在 +Z 方向，枪管轴线略低于滑套上沿
+        const boreY = pbox.max.y - suppDia * 0.62
+        suppModel.position.set(
+          -suppCenter.x,
+          boreY - suppCenter.y,
+          pbox.max.z + suppLen / 2 - 0.008 - suppCenter.z
+        )
+
+        const assembly = new THREE.Group()
+        assembly.add(pistolModel, suppModel)
+        // 让枪口朝向相机前方（-Z）
+        assembly.rotation.y = Math.PI
+        assembly.scale.setScalar(2.05)
+        assembly.updateMatrixWorld(true)
+
+        const rawBox = new THREE.Box3().setFromObject(assembly)
+        // 对齐到程序化枪身的位置：枪尾贴近相机，握把位于视线下方
+        assembly.position.set(
+          -(rawBox.max.x + rawBox.min.x) / 2,
+          -0.14 - (rawBox.max.y + rawBox.min.y) / 2,
+          0.14 - rawBox.max.z
+        )
+
+        this.gun.add(assembly)
+        this.gun.updateMatrixWorld(true)
+        if (this.proceduralGun) this.proceduralGun.visible = false
+
+        // 换算到枪身局部坐标，用来安放瞄具与枪口光
+        const invGun = new THREE.Matrix4().copy(this.gun.matrixWorld).invert()
+        const localBox = new THREE.Box3().setFromObject(assembly).applyMatrix4(invGun)
+
+        // 红点镜装在滑套顶部靠后
+        this.placeSight(localBox.max.y, localBox.max.z - 0.1)
+
+        // 枪口微光对齐到消音器前端
+        const suppWorld = new THREE.Vector3()
+        suppModel.getWorldPosition(suppWorld)
+        this.gun.worldToLocal(suppWorld)
+        this.muzzle.position.set(suppWorld.x, suppWorld.y, localBox.min.z - 0.01)
+        this.muzzleLight.position.copy(this.muzzle.position)
+
+        // 换弹动画：使用模型自带的弹匣 / 套筒动画
+        this.gunMixer = new THREE.AnimationMixer(pistolModel)
+        const clips: Record<string, THREE.AnimationClip> = {}
+        for (const clip of pistol.animations) clips[clip.name] = clip
+        this.gunClips = clips
+      })
+      .catch(() => {
+        // 加载失败保留程序化枪械
+        this.gunLoading = false
+      })
+  }
+
   // -------- 输入 --------
   private handleMouseMove(e: MouseEvent) {
     if (this.state !== 'playing') return
@@ -672,7 +955,7 @@ class AimGame {
     // 指针锁定失败时的兜底：直接点击画布也能射击
     if (!locked && e.target !== this.renderer.domElement) return
     if (e.button === 0) this.shoot()
-    else if (e.button === 2) this.ads = true
+    else if (e.button === 2 && !this.reloading) this.ads = true
   }
 
   private handleMouseUp(e: MouseEvent) {
@@ -682,6 +965,8 @@ class AimGame {
   private handleLockChange() {
     const locked = document.pointerLockElement === this.renderer.domElement
     if (!locked && this.state === 'playing') {
+      this.keys.clear()
+      this.ads = false
       this.state = 'paused'
       this.cb.onState('paused')
     } else if (locked && this.state === 'paused') {
@@ -711,12 +996,8 @@ class AimGame {
     if (this.elapsed > 6 && roll < 0.14) kind = 'decoy'
     else if (roll > 0.86) kind = 'golden'
 
-    const sizeScale = kind === 'golden' ? 0.78 : kind === 'decoy' ? 1.1 : 1
-    const radius = cfg.radius * sizeScale * rand(0.92, 1.08)
-    const sphereMat =
-      kind === 'golden' ? this.goldenMat : kind === 'decoy' ? this.decoyMat : this.targetMat
-    const ringMat =
-      kind === 'golden' ? this.goldenRingMat : kind === 'decoy' ? this.decoyRingMat : this.ringMat
+    const sizeScale = kind === 'golden' ? 0.8 : kind === 'decoy' ? 1.05 : 1
+    const radius = cfg.radius * sizeScale * rand(0.94, 1.06)
 
     const group = new THREE.Group()
     group.position.set(
@@ -724,29 +1005,40 @@ class AimGame {
       rand(ROOM.minY, ROOM.maxY),
       rand(ROOM.minZ, ROOM.maxZ)
     )
+    group.scale.setScalar(radius)
 
-    const sphere = new THREE.Mesh(this.sphereGeo, sphereMat)
-    sphere.scale.setScalar(radius)
-    group.add(sphere)
+    // 靶面：带环数贴图的钢板靶（圆柱侧壁为金属，正面为靶纸）
+    const capMat = this.targetCapMats[kind] ?? this.targetCapMats.normal
+    const plate = new THREE.Mesh(this.plateGeo, [
+      this.targetSideMat,
+      capMat as THREE.Material,
+      this.targetBackMat,
+    ])
+    plate.rotation.x = Math.PI / 2
+    group.add(plate)
 
-    const core = new THREE.Mesh(this.coreGeo, this.coreMat)
-    core.scale.setScalar(radius * 0.75)
-    group.add(core)
+    // 外圈金属包边
+    const rim = new THREE.Mesh(this.rimGeo, this.targetSideMat)
+    rim.position.z = 0.045
+    group.add(rim)
 
-    const ring = new THREE.Mesh(this.ringGeo, ringMat)
-    ring.scale.setScalar(radius)
-    ring.rotation.x = Math.PI / 2
-    group.add(ring)
+    // 中心凸起的靶心
+    const bossMat = this.targetBossMats[kind] ?? this.targetBossMats.normal
+    const boss = new THREE.Mesh(this.bossGeo, bossMat as THREE.Material)
+    boss.rotation.x = Math.PI / 2
+    boss.position.z = 0.075
+    group.add(boss)
 
     const glow = new THREE.Sprite(this.glowMat)
-    glow.scale.setScalar(radius * 4.4)
+    glow.scale.setScalar(3.4)
+    glow.position.z = -0.03
     group.add(glow)
 
     const lifetime = cfg.lifetime * (1 - progress * 0.28) * (kind === 'golden' ? 0.82 : 1)
 
     const data: TargetData = {
       group,
-      mesh: sphere,
+      face: plate,
       base: group.position.clone(),
       axis: Math.random() < 0.5 ? 'x' : 'y',
       amp: rand(1.2, 2.6),
@@ -755,20 +1047,19 @@ class AimGame {
       born: this.elapsed,
       expireAt: this.elapsed + lifetime,
       radius,
-      ring,
       kind,
     }
-    sphere.userData.targetData = data
+    plate.userData.targetData = data
     this.scene.add(group)
     this.targets.push(data)
-    this.hittables.push(sphere)
+    this.hittables.push(plate)
   }
 
   private removeTarget(data: TargetData) {
     this.scene.remove(data.group)
     const i = this.targets.indexOf(data)
     if (i >= 0) this.targets.splice(i, 1)
-    const hi = this.hittables.indexOf(data.mesh)
+    const hi = this.hittables.indexOf(data.face)
     if (hi >= 0) this.hittables.splice(hi, 1)
   }
 
@@ -778,7 +1069,124 @@ class AimGame {
     this.hittables = []
   }
 
+  /** 按模式配色重建三种靶面贴图 */
+  private primeTargetTextures() {
+    for (const kind of ['normal', 'golden', 'decoy'] as TargetKind[]) {
+      const old = this.targetTextures[kind]
+      if (old) {
+        old.dispose()
+        const ti = this.textures.indexOf(old)
+        if (ti >= 0) this.textures.splice(ti, 1)
+      }
+      const color = kind === 'golden' ? 0xffc93c : kind === 'decoy' ? 0xe23b3b : this.modeCfg.color
+      const tex = this.makeTargetTexture(kind, color)
+      this.targetTextures[kind] = tex
+
+      let cap = this.targetCapMats[kind as TargetKind]
+      if (!cap) {
+        cap = new THREE.MeshStandardMaterial({
+          map: tex,
+          emissive: 0xffffff,
+          emissiveMap: tex,
+          emissiveIntensity: 0.42,
+          roughness: 0.62,
+          metalness: 0.18,
+        })
+        this.targetCapMats[kind as TargetKind] = cap
+        this.mats.push(cap)
+      } else {
+        cap.map = tex
+        cap.emissiveMap = tex
+        cap.needsUpdate = true
+      }
+
+      if (!this.targetBossMats[kind as TargetKind]) {
+        const boss = new THREE.MeshBasicMaterial({ color })
+        this.targetBossMats[kind as TargetKind] = boss
+        this.mats.push(boss)
+      }
+    }
+  }
+
+  /** 画一张环数靶纸贴图 */
+  private makeTargetTexture(kind: TargetKind, colorHex: number): THREE.CanvasTexture {
+    const size = 256
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = size
+    const ctx = canvas.getContext('2d')!
+    const cx = size / 2
+    const cy = size / 2
+    const R = size / 2 - 2
+
+    const base = new THREE.Color(colorHex)
+    const light = base.clone().lerp(new THREE.Color(0xf8fafc), 0.85)
+    const dark = base.clone().multiplyScalar(0.3)
+
+    ctx.fillStyle = '#05080e'
+    ctx.fillRect(0, 0, size, size)
+
+    // 10 环
+    for (let i = 10; i >= 1; i--) {
+      ctx.beginPath()
+      ctx.arc(cx, cy, (i / 10) * R, 0, Math.PI * 2)
+      ctx.fillStyle = `#${(i % 2 === 0 ? light : dark).getHexString()}`
+      ctx.fill()
+    }
+
+    // 环线
+    ctx.strokeStyle = 'rgba(0,0,0,0.35)'
+    ctx.lineWidth = 1
+    for (let i = 1; i <= 10; i++) {
+      ctx.beginPath()
+      ctx.arc(cx, cy, (i / 10) * R, 0, Math.PI * 2)
+      ctx.stroke()
+    }
+
+    // 靶心
+    ctx.beginPath()
+    ctx.arc(cx, cy, R * 0.075, 0, Math.PI * 2)
+    ctx.fillStyle = `#${base.clone().lerp(new THREE.Color(0xffffff), 0.45).getHexString()}`
+    ctx.fill()
+
+    // 12 条沿半径的刻度
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)'
+    ctx.lineWidth = 2
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2
+      ctx.beginPath()
+      ctx.moveTo(cx + Math.cos(a) * R * 0.86, cy + Math.sin(a) * R * 0.86)
+      ctx.lineTo(cx + Math.cos(a) * R * 0.97, cy + Math.sin(a) * R * 0.97)
+      ctx.stroke()
+    }
+
+    if (kind === 'decoy') {
+      ctx.strokeStyle = 'rgba(255,255,255,0.9)'
+      ctx.lineWidth = size * 0.055
+      ctx.lineCap = 'round'
+      const k = R * 0.55
+      ctx.beginPath()
+      ctx.moveTo(cx - k, cy - k)
+      ctx.lineTo(cx + k, cy + k)
+      ctx.moveTo(cx + k, cy - k)
+      ctx.lineTo(cx - k, cy + k)
+      ctx.stroke()
+    }
+
+    const tex = new THREE.CanvasTexture(canvas)
+    tex.colorSpace = THREE.SRGBColorSpace
+    tex.anisotropy = 4
+    this.textures.push(tex)
+    return tex
+  }
+
   private shoot() {
+    if (this.reloading) return
+    if (this.ammo <= 0) {
+      this.sfx.empty()
+      this.startReload()
+      return
+    }
+    this.ammo--
     this.stats.shots++
     this.sfx.shoot()
     this.recoil = Math.min(this.recoil + 0.1, 0.26)
@@ -790,6 +1198,9 @@ class AimGame {
     this.raycaster.setFromCamera(this.center, this.camera)
     this.raycaster.far = 120
     const hits = this.raycaster.intersectObjects(this.hittables, false)
+
+    if (this.ammo <= 0) this.startReload()
+
     if (hits.length === 0) {
       this.stats.combo = 0
       return
@@ -828,6 +1239,94 @@ class AimGame {
     this.removeTarget(data)
   }
 
+  // -------- 移动 / 换弹 --------
+  private updateMovement(dt: number) {
+    const forward =
+      (this.keys.has('w') || this.keys.has('arrowup') ? 1 : 0) -
+      (this.keys.has('s') || this.keys.has('arrowdown') ? 1 : 0)
+    const strafe =
+      (this.keys.has('d') || this.keys.has('arrowright') ? 1 : 0) -
+      (this.keys.has('a') || this.keys.has('arrowleft') ? 1 : 0)
+
+    const sprint = this.keys.has('shift') ? 1.7 : 1
+    const speed = 4.4 * sprint
+    const sin = Math.sin(this.yaw)
+    const cos = Math.cos(this.yaw)
+
+    let vx = -sin * forward + cos * strafe
+    let vz = -cos * forward - sin * strafe
+    const len = Math.hypot(vx, vz)
+    if (len > 1e-4) {
+      vx /= len
+      vz /= len
+    }
+    const moving = len > 1e-4
+
+    if (moving) {
+      this.playerPos.x = clamp(this.playerPos.x + vx * speed * dt, ARENA.minX, ARENA.maxX)
+      this.playerPos.z = clamp(this.playerPos.z + vz * speed * dt, ARENA.minZ, ARENA.maxZ)
+      this.walkPhase += dt * speed * 2.1
+      this.stepTimer -= dt
+      if (this.stepTimer <= 0) {
+        this.stepTimer = this.ads ? 0.55 : sprint > 1 ? 0.3 : 0.4
+        this.sfx.step()
+      }
+    } else {
+      this.stepTimer = 0
+    }
+
+    this.strafeLean = damp(this.strafeLean, strafe, 8, dt)
+
+    const bob = moving ? Math.sin(this.walkPhase) * 0.03 * (sprint > 1 ? 1.4 : 1) : 0
+    this.camera.position.set(this.playerPos.x, 1.7 + bob, this.playerPos.z)
+  }
+
+  private startReload() {
+    if (this.reloading || this.ammo >= MAG_SIZE) return
+    this.reloading = true
+    this.reloadT = 0
+    this.reloadStage = 1
+    this.ads = false
+    this.sfx.magOut()
+    this.playGunClip('magazine-open')
+    this.emitStats()
+  }
+
+  private updateReload(dt: number) {
+    if (!this.reloading) return
+    this.reloadT += dt
+    const p = this.reloadT / RELOAD_TIME
+    if (p > 0.55 && this.reloadStage === 1) {
+      this.reloadStage = 2
+      this.sfx.magIn()
+      this.playGunClip('magazine-close')
+    }
+    if (p > 0.82 && this.reloadStage === 2) {
+      this.reloadStage = 3
+      this.sfx.rack()
+      this.playGunClip('slide-open')
+    }
+    if (this.reloadT >= RELOAD_TIME) {
+      this.reloading = false
+      this.ammo = MAG_SIZE
+      this.reloadStage = 0
+      this.playGunClip('slide-close')
+      this.emitStats()
+    }
+  }
+
+  /** 播放枪械模型自带的弹匣 / 套筒动画 */
+  private playGunClip(name: string) {
+    const clip = this.gunClips[name]
+    if (!this.gunMixer || !clip) return
+    this.gunMixer.stopAllAction()
+    const action = this.gunMixer.clipAction(clip)
+    action.reset()
+    action.setLoop(THREE.LoopOnce, 1)
+    action.clampWhenFinished = true
+    action.play()
+  }
+
   // -------- 生命周期 --------
   start() {
     this.clearTargets()
@@ -838,15 +1337,20 @@ class AimGame {
     this.pitch = 0
     this.ads = false
     this.recoil = 0
+    this.ammo = MAG_SIZE
+    this.reloading = false
+    this.reloadT = 0
+    this.reloadStage = 0
+    this.keys.clear()
+    this.playerPos.set(0, 1.7, 0)
+    this.camera.position.set(0, 1.7, 0)
+    this.camera.rotation.z = 0
     this.stats = { score: 0, hits: 0, shots: 0, combo: 0, bestCombo: 0, missed: 0, reactionSum: 0, reactionCount: 0 }
 
     const cfg = this.cb.getConfig()
     this.modeCfg = MODES[cfg.mode]
     this.runMode = cfg.mode
-    this.targetMat.color.setHex(this.modeCfg.color)
-    this.targetMat.emissive.setHex(this.modeCfg.color)
-    this.coreMat.color.setHex(this.modeCfg.core)
-    this.ringMat.color.setHex(this.modeCfg.color)
+    this.primeTargetTextures()
     this.camera.fov = cfg.fov
     this.camera.updateProjectionMatrix()
 
@@ -882,6 +1386,9 @@ class AimGame {
     if (this.state === 'finished') return
     this.state = 'finished'
     this.clearTargets()
+    this.keys.clear()
+    this.ads = false
+    if (this.dotSprite) this.dotSprite.visible = false
     if (document.pointerLockElement === this.renderer.domElement) document.exitPointerLock?.()
     this.sfx.finish()
     this.emitStats()
@@ -914,6 +1421,11 @@ class AimGame {
       combo: s.combo,
       bestCombo: s.bestCombo,
       timeLeft: Math.max(0, this.cb.getConfig().duration - this.elapsed),
+      ammo: this.ammo,
+      magSize: MAG_SIZE,
+      reloading: this.reloading,
+      reloadProgress: this.reloading ? clamp(this.reloadT / RELOAD_TIME, 0, 1) : 0,
+      ads: this.ads,
     })
   }
 
@@ -947,23 +1459,52 @@ class AimGame {
       return
     }
 
+    // 玩家自由走动
+    this.updateMovement(dt)
+
     // 相机
     this.camera.rotation.y = this.yaw
     this.camera.rotation.x = this.pitch
-    const targetFov = this.ads ? 52 : cfg.fov
+    this.camera.rotation.z = damp(this.camera.rotation.z, -this.strafeLean * 0.02, 8, dt)
+    const targetFov = this.ads ? 45 : cfg.fov
     this.camera.fov = damp(this.camera.fov, targetFov, 14, dt)
     this.camera.updateProjectionMatrix()
 
-    // 枪械后坐 / 摆动 / 开镜位移
+    // 换弹进度与模型动画
+    this.updateReload(dt)
+    this.gunMixer?.update(dt)
+
+    // 枪械后坐 / 摆动 / 开镜位移（开镜时枪身轴线对齐画面中心）
     this.recoil = damp(this.recoil, 0, 16, dt)
     this.swayX = damp(this.swayX, 0, 10, dt)
     this.swayY = damp(this.swayY, 0, 10, dt)
-    const gp = this.ads ? { x: 0, y: -0.115, z: -0.5 } : { x: 0.32, y: -0.28, z: -0.7 }
-    this.gun.position.x = damp(this.gun.position.x, gp.x + this.swayX * 0.6, 14, dt)
-    this.gun.position.y = damp(this.gun.position.y, gp.y + this.swayY * 0.6, 14, dt)
+    const reloadOffset = this.reloading
+      ? Math.sin(clamp(this.reloadT / RELOAD_TIME, 0, 1) * Math.PI)
+      : 0
+    const gp = this.ads
+      ? { x: 0, y: -this.sightY, z: -0.42 }
+      : { x: 0.32, y: -0.28, z: -0.7 }
+    // 开镜时彻底锁死枪身偏移与旋转，保证红点严格落在画面中心（即弹着点）
+    const swayK = this.ads ? 0 : 1
+    this.gun.position.x = damp(this.gun.position.x, gp.x + this.swayX * 0.35 * swayK, 14, dt)
+    this.gun.position.y = damp(
+      this.gun.position.y,
+      gp.y + this.swayY * 0.35 * swayK - reloadOffset * 0.14,
+      14,
+      dt
+    )
     this.gun.position.z = damp(this.gun.position.z, gp.z + this.recoil * 0.45, 16, dt)
-    this.gun.rotation.x = damp(this.gun.rotation.x, this.recoil * 0.9 + this.swayY * 0.5, 16, dt)
-    this.gun.rotation.y = damp(this.gun.rotation.y, this.swayX * 0.8, 14, dt)
+    this.gun.rotation.x = damp(
+      this.gun.rotation.x,
+      this.ads ? 0 : this.recoil * 0.9 + this.swayY * 0.5,
+      16,
+      dt
+    )
+    this.gun.rotation.y = damp(this.gun.rotation.y, this.ads ? 0 : this.swayX * 0.8, 14, dt)
+    this.gun.rotation.z = damp(this.gun.rotation.z, reloadOffset * 0.85, 10, dt)
+
+    // 红点只在开镜且非换弹时显示
+    if (this.dotSprite) this.dotSprite.visible = this.ads && !this.reloading
 
     if (this.flashTimer > 0) {
       this.flashTimer -= dt
@@ -974,7 +1515,7 @@ class AimGame {
       }
     }
 
-    // 目标
+    // 目标：始终朝向玩家，移动靶做正弦漂移
     for (let i = this.targets.length - 1; i >= 0; i--) {
       const t = this.targets[i]
       if (this.modeCfg.moving) {
@@ -982,8 +1523,11 @@ class AimGame {
         if (t.axis === 'x') t.group.position.x = clamp(t.base.x + v, ROOM.minX, ROOM.maxX)
         else t.group.position.y = clamp(t.base.y + v, ROOM.minY, ROOM.maxY)
       }
-      t.group.rotation.z += dt * 0.5
-      t.ring.rotation.z += dt * 1.1
+      t.group.rotation.y = Math.atan2(
+        this.camera.position.x - t.group.position.x,
+        this.camera.position.z - t.group.position.z
+      )
+      t.group.rotation.z = Math.sin(this.elapsed * 0.9 + t.phase) * 0.06
       if (this.elapsed > t.expireAt) {
         // 诱饵靶自然消失不打断连击
         if (t.kind !== 'decoy') {
@@ -1004,7 +1548,7 @@ class AimGame {
 
     this.particles.update(dt)
     this.statTimer += dt
-    if (this.statTimer >= 0.1) {
+    if (this.statTimer >= 0.05) {
       this.statTimer = 0
       this.emitStats()
     }
@@ -1014,6 +1558,8 @@ class AimGame {
     this.recoil = damp(this.recoil, 0, 10, dt)
     this.gun.position.z = damp(this.gun.position.z, -0.7, 10, dt)
     this.gun.rotation.x = damp(this.gun.rotation.x, 0, 10, dt)
+    this.gun.rotation.z = damp(this.gun.rotation.z, 0, 10, dt)
+    if (this.dotSprite) this.dotSprite.visible = false
     this.particles.update(dt)
     if (this.flashTimer > 0) {
       this.flashTimer -= dt
@@ -1033,9 +1579,13 @@ class AimGame {
     document.removeEventListener('mouseup', this.onMouseUp)
     document.removeEventListener('pointerlockchange', this.onLockChange)
     window.removeEventListener('keydown', this.onKeyDown)
+    window.removeEventListener('keyup', this.onKeyUp)
     this.renderer.domElement.removeEventListener('contextmenu', this.onContextMenu)
     if (document.pointerLockElement === this.renderer.domElement) document.exitPointerLock?.()
 
+    this.keys.clear()
+    this.gunMixer?.stopAllAction()
+    this.gunMixer = null
     this.particles.dispose()
     this.renderer.forceContextLoss()
     this.renderer.dispose()
@@ -1046,7 +1596,12 @@ class AimGame {
     for (const m of this.mats) m.dispose()
     for (const t of this.textures) t.dispose()
     this.gun.traverse((o) => {
-      if (o instanceof THREE.Mesh && o.geometry) o.geometry.dispose()
+      if (o instanceof THREE.Mesh) {
+        o.geometry?.dispose()
+        const mat = o.material
+        if (Array.isArray(mat)) mat.forEach((m) => m.dispose())
+        else mat?.dispose()
+      }
     })
   }
 }

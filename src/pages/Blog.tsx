@@ -212,14 +212,16 @@ export default function Blog() {
   }
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files
-    if (!files || !user) return
+    const input = e.target
+    const files = input.files ? Array.from(input.files) : []
+    input.value = '' // 允许重复选择同一张图片
+    if (files.length === 0 || !user) return
     if (!emailConfirmed) return
     
     setUploadingImages(true)
     
     try {
-      for (const file of Array.from(files)) {
+      for (const file of files) {
         const fileName = `blog/${user.id}_${Date.now()}_${file.name}`
         const { error } = await supabase.storage
           .from('blog-images')
@@ -241,12 +243,16 @@ export default function Blog() {
   }
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selected = e.target.files
-    e.target.value = '' // 允许重复选择同一个文件
-    if (!selected || selected.length === 0 || !user) return
-    if (!emailConfirmed) return
+    const input = e.target
+    // FileList 是实时对象：必须先复制成数组再清空 input，否则文件会被一并清掉
+    const incoming = input.files ? Array.from(input.files) : []
+    input.value = '' // 允许重复选择同一个文件
+    if (incoming.length === 0 || !user) return
+    if (!emailConfirmed) {
+      setFileError(t('auth.emailConfirmRequired'))
+      return
+    }
 
-    const incoming = Array.from(selected)
     const currentTotal = postFiles.reduce((sum, f) => sum + f.size, 0)
     const incomingTotal = incoming.reduce((sum, f) => sum + f.size, 0)
 

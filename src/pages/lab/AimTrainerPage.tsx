@@ -24,6 +24,11 @@ const EMPTY_STATS: AimStats = {
   combo: 0,
   bestCombo: 0,
   timeLeft: 60,
+  ammo: 12,
+  magSize: 12,
+  reloading: false,
+  reloadProgress: 0,
+  ads: false,
 }
 
 const MODES: { id: AimMode; icon: typeof Target; titleKey: string; descKey: string; accent: string }[] = [
@@ -175,7 +180,27 @@ export default function AimTrainerPage() {
             <p className="text-xs text-theme-secondary">{t('lab.games.aimTrainer.bestScore')}</p>
             <p className="text-lg sm:text-xl font-bold text-fuchsia-400">{bestScore.toLocaleString()}</p>
           </div>
+          <div className="bg-theme-tertiary rounded-lg px-3 sm:px-4 py-1.5 sm:py-2 text-center min-w-[84px]">
+            <p className="text-xs text-theme-secondary">{t('lab.games.aimTrainer.ammo')}</p>
+            <p
+              className={`text-lg sm:text-xl font-bold ${
+                stats.reloading
+                  ? 'text-amber-400'
+                  : stats.ammo <= 3
+                    ? 'text-red-400'
+                    : 'text-emerald-400'
+              }`}
+            >
+              {stats.reloading
+                ? t('lab.games.aimTrainer.reloading')
+                : `${stats.ammo} / ${stats.magSize}`}
+            </p>
+          </div>
         </div>
+
+        <p className="text-center text-[11px] sm:text-xs text-theme-secondary">
+          {t('lab.games.aimTrainer.controls')}
+        </p>
 
         {/* 游戏容器 */}
         <div className="flex justify-end">
@@ -195,8 +220,8 @@ export default function AimTrainerPage() {
             onFinish={handleFinish}
           />
 
-          {/* 准星 */}
-          {isPlaying && (
+          {/* 准星（开镜时隐藏，改用红点镜的红点作为弹着点） */}
+          {isPlaying && !stats.ads && (
             <div className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
               <div className="relative w-7 h-7">
                 <span className="absolute left-1/2 top-0 -translate-x-1/2 w-[2px] h-2 bg-cyan-300/90" />
@@ -205,6 +230,52 @@ export default function AimTrainerPage() {
                 <span className="absolute top-1/2 right-0 -translate-y-1/2 w-2 h-[2px] bg-cyan-300/90" />
                 <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[3px] h-[3px] rounded-full bg-cyan-200" />
               </div>
+            </div>
+          )}
+
+          {/* 游戏内 HUD：弹药 / 换弹进度 / 连击 */}
+          {isPlaying && (
+            <div className="pointer-events-none absolute inset-0 z-[5]">
+              {stats.reloading && (
+                <div className="absolute left-1/2 top-[60%] -translate-x-1/2 text-center">
+                  <p className="text-xs sm:text-sm tracking-[0.32em] text-amber-300/90">
+                    {t('lab.games.aimTrainer.reloading')}
+                  </p>
+                  <div className="mt-1.5 h-1 w-40 overflow-hidden rounded-full bg-white/15">
+                    <div
+                      className="h-full rounded-full bg-amber-400 transition-[width] duration-75"
+                      style={{ width: `${stats.reloadProgress * 100}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="absolute bottom-3 right-3 rounded-lg border border-white/10 bg-slate-950/55 px-3 py-2 backdrop-blur-sm">
+                <div className="flex items-baseline gap-1">
+                  <span
+                    className={`text-3xl font-black tabular-nums leading-none ${
+                      stats.reloading
+                        ? 'text-amber-300'
+                        : stats.ammo <= 3
+                          ? 'text-red-400'
+                          : 'text-white'
+                    }`}
+                  >
+                    {stats.ammo}
+                  </span>
+                  <span className="text-sm text-white/45">/ {stats.magSize}</span>
+                </div>
+                <p className="mt-1 text-[10px] leading-none text-white/40">
+                  {stats.reloading ? `${Math.round(stats.reloadProgress * 100)}%` : 'R'}
+                </p>
+              </div>
+
+              {stats.combo > 1 && (
+                <div className="absolute bottom-3 left-3 rounded-lg border border-white/10 bg-slate-950/55 px-3 py-2 backdrop-blur-sm">
+                  <p className="text-[10px] leading-none text-white/40">COMBO</p>
+                  <p className="mt-1 text-xl font-black leading-none text-yellow-400">x{stats.combo}</p>
+                </div>
+              )}
             </div>
           )}
 

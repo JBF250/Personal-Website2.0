@@ -553,7 +553,7 @@
       "aimTrainer": {
         "title": "3D 练枪场",
         "desc": "FPS 玩家专属的瞄准训练",
-        "instructions": "鼠标瞄准 · 左键射击 · 右键开镜 · Esc 暂停",
+        "instructions": "鼠标瞄准 · 左键射击 · 右键红点 · WASD 移动 · R 换弹 · Esc 暂停",
         "mode": "训练模式",
         "static": "静态靶",
         "moving": "移动靶",
@@ -579,7 +579,10 @@
         "clickToAim": "开始后鼠标将被锁定，按 Esc 暂停",
         "tip": "命中靶心可获得 1.5 倍分数，连续命中会累积连击倍率。建议先低灵敏度练定位，再逐步提高。",
         "modeChanged": "训练模式已更改，继续将重新开始本次训练",
-        "mechanics": "金靶 = 3 倍分数 · 红色诱饵靶请勿射击（-150 分）"
+        "mechanics": "金靶 = 3 倍分数 · 红色诱饵靶请勿射击（-150 分）",
+        "ammo": "弹药",
+        "reloading": "换弹中",
+        "controls": "WASD 移动 · Shift 疾跑 · 右键红点镜 · R 换弹（备弹无限）· Esc 暂停"
       }
     }
   },

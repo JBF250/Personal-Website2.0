@@ -552,7 +552,7 @@
       "aimTrainer": {
         "title": "3D Aim Trainer",
         "desc": "Aim training built for FPS players",
-        "instructions": "Mouse to aim · Left click to shoot · Right click to ADS · Esc to pause",
+        "instructions": "Mouse to aim · Left click to shoot · Right click for red dot · WASD to move · R to reload · Esc to pause",
         "mode": "Mode",
         "static": "Static",
         "moving": "Moving",
@@ -578,7 +578,10 @@
         "clickToAim": "The mouse will be locked after starting. Press Esc to pause.",
         "tip": "Center hits award 1.5x points, and consecutive hits build a combo multiplier. Start with low sensitivity for precision, then raise it gradually.",
         "modeChanged": "Mode changed. Resuming will restart this run.",
-        "mechanics": "Gold targets = 3x score · Do not shoot red decoys (-150)"
+        "mechanics": "Gold targets = 3x score · Do not shoot red decoys (-150)",
+        "ammo": "Ammo",
+        "reloading": "Reloading",
+        "controls": "WASD to move · Shift to sprint · Right click for red dot · R to reload (infinite reserve) · Esc to pause"
       }
     }
   },
