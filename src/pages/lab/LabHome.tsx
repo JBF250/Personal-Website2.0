@@ -1,7 +1,7 @@
 import { useI18n } from '@/context/I18nContext'
 import { useNavigate } from 'react-router-dom'
 import AccordionGallery from '@/components/AccordionGallery'
-import { QrCode, Image, Grid3x3, Keyboard, Timer, Rocket, FileImage, Music, ScanText, Mic, type LucideIcon } from 'lucide-react'
+import { QrCode, Image, Grid3x3, Keyboard, Timer, Rocket, FileImage, Music, ScanText, Mic, Crosshair, type LucideIcon } from 'lucide-react'
 import { useState, useEffect, useRef } from 'react'
 
 interface LabItem {
@@ -27,6 +27,7 @@ const games: LabItem[] = [
   { id: '2048', path: '/lab/game/2048', icon: Grid3x3, titleKey: 'lab.games.game2048.title', descKey: 'lab.games.game2048.desc' },
   { id: 'reaction', path: '/lab/game/reaction', icon: Timer, titleKey: 'lab.games.reaction.title', descKey: 'lab.games.reaction.desc' },
   { id: '3d-runner', path: '/lab/game/3d-runner', icon: Rocket, titleKey: 'lab.games.runner3d.title', descKey: 'lab.games.runner3d.desc' },
+  { id: 'aim-trainer', path: '/lab/game/aim-trainer', icon: Crosshair, titleKey: 'lab.games.aimTrainer.title', descKey: 'lab.games.aimTrainer.desc' },
 ]
 
 export default function LabHome() {

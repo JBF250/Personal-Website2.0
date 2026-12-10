@@ -59,12 +59,20 @@ export type User = {
   custom_cursor: boolean
 }
 
+export type PostFile = {
+  name: string
+  url: string
+  size: number
+  type: string
+}
+
 export type CommunityPost = {
   id: string
   user_id: string
   title: string
   content: string
   images: string[]
+  files?: PostFile[]
   author_display_name: string
   author_avatar_url: string | null
   created_at: string

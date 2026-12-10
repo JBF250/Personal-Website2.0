@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import { useI18n } from '@/context/I18nContext'
 import { useAuth } from '@/context/AuthContext'
@@ -6,6 +6,7 @@ import { LabLayout } from './LabLayout'
 import { Leaderboard } from './Leaderboard'
 import { submitScore } from '@/lib/leaderboard'
 import SubwaySurferGame, { type GameState, type GameStats } from './SubwaySurferGame'
+import { GameFullscreenButton, FullscreenHint, useFullscreen } from './GameFullscreenButton'
 import { RotateCcw, LogIn, Trophy, Play, Shield, Magnet, Zap, Gauge } from 'lucide-react'
 
 export default function Runner3DPage() {
@@ -27,6 +28,8 @@ export default function Runner3DPage() {
   // 道具拾取提示 (显示几秒后自动消失)
   const [powerupToast, setPowerupToast] = useState<{ type: 'shield' | 'magnet' | 'double' | 'speed'; name: string; desc: string } | null>(null)
   const powerupToastTimerRef = useRef<number | null>(null)
+  const stageRef = useRef<HTMLDivElement>(null)
+  const { isFullscreen, toggle: toggleFullscreen } = useFullscreen(stageRef)
 
   const handleGameStateChange = useCallback((state: GameState) => {
     setGameState(state)
@@ -40,6 +43,17 @@ export default function Runner3DPage() {
     setGameSpeed(stats.speed)
     setActivePowerups({ ...stats.powerups })
   }, [])
+
+  // 结算时记录本地最高分
+  useEffect(() => {
+    if (gameState !== 'gameover' || score <= 0) return
+    const key = 'lab_runner3d_highscore'
+    const prev = Number(localStorage.getItem(key) || 0)
+    if (score > prev) {
+      localStorage.setItem(key, String(score))
+      setIsNewHighScore(true)
+    }
+  }, [gameState, score])
 
   const handlePowerupPickup = useCallback((type: 'shield' | 'magnet' | 'double' | 'speed') => {
     const info = {
@@ -139,7 +153,7 @@ export default function Runner3DPage() {
             </div>
             <div className="bg-theme-tertiary rounded-lg px-3 sm:px-4 py-1.5 sm:py-2 text-center min-w-[50px] sm:min-w-[60px]">
               <p className="text-xs text-theme-secondary">{t('lab.games.speed')}</p>
-              <p className="text-lg sm:text-xl font-bold text-green-400">{Math.floor(gameSpeed)}</p>
+              <p className="text-lg sm:text-xl font-bold text-green-400">{Math.floor(gameSpeed * 3.6)}</p>
             </div>
           </div>
 
@@ -173,9 +187,14 @@ export default function Runner3DPage() {
         </div>
 
         {/* 游戏容器 */}
+        <div className="flex justify-end">
+          <GameFullscreenButton isFullscreen={isFullscreen} onToggle={toggleFullscreen} />
+        </div>
         <div
-          className="relative w-full h-[400px] sm:h-[500px] md:h-[600px] rounded-xl overflow-hidden bg-slate-900"
+          ref={stageRef}
+          className="relative w-full h-[400px] sm:h-[500px] md:h-[600px] rounded-xl overflow-hidden bg-slate-900 [&:fullscreen]:h-screen [&:fullscreen]:w-screen [&:fullscreen]:rounded-none"
         >
+          <FullscreenHint show={isFullscreen} />
           <SubwaySurferGame
             onGameStateChange={handleGameStateChange}
             onStatsUpdate={handleStatsUpdate}
@@ -221,7 +240,7 @@ export default function Runner3DPage() {
             <div className="absolute top-3 left-3 right-3 flex justify-between items-start pointer-events-none z-40">
               <div className="bg-black/50 backdrop-blur rounded-lg px-3 py-2">
                 <p className="text-white text-xl font-bold">{score.toLocaleString()}</p>
-                <p className="text-white/60 text-xs">{distance}m · {coinCount}💰 · {Math.floor(gameSpeed)}km/h</p>
+                <p className="text-white/60 text-xs">{distance}m · {coinCount}💰 · {Math.floor(gameSpeed * 3.6)}km/h</p>
                 {comboCount > 1 && (
                   <p className="text-yellow-400 text-xs font-bold mt-0.5">{comboCount}x 连击!</p>
                 )}

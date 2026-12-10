@@ -1,9 +1,20 @@
 import { useState, useEffect, useRef } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
-import { ArrowLeft, ThumbsUp, MessageCircle, Send, ArrowUp, Trash2 } from 'lucide-react'
+import {
+  ArrowLeft,
+  ThumbsUp,
+  MessageCircle,
+  Send,
+  ArrowUp,
+  Trash2,
+  Download,
+  Paperclip,
+  FileText,
+} from 'lucide-react'
 import { useI18n } from '@/context/I18nContext'
 import { useAuth } from '@/context/AuthContext'
 import { supabase, type CommunityPost } from '@/lib/supabase'
+import { formatFileSize, getFileDownloadUrl } from '@/lib/postFiles'
 import gainianPosts, { type GainianPost } from '@/lib/gainianPosts'
 import { useResetScroll } from '@/hooks/useResetScroll'
 import Avatar from '@/components/Avatar'
@@ -454,6 +465,43 @@ export default function BlogDetail() {
           <div className="prose max-w-none mb-16">
             {renderPostContent()}
           </div>
+
+          {type === 'community' && post?.files && post.files.length > 0 && (
+            <section className="mb-16">
+              <h2 className="flex items-center gap-2 font-display font-bold text-xl text-theme-primary mb-4">
+                <Paperclip className="w-5 h-5 text-theme-secondary" />
+                {t('blog.attachments')}
+                <span className="text-sm font-normal text-theme-secondary">({post.files.length})</span>
+              </h2>
+              <ul className="space-y-2">
+                {post.files.map((file, index) => (
+                  <li key={`${file.url}-${index}`}>
+                    <a
+                      href={getFileDownloadUrl(file)}
+                      download={file.name}
+                      className="group flex items-center gap-3 rounded-xl border border-theme-color bg-theme-card px-4 py-3 hover:border-primary/60 hover:bg-theme-hover transition-colors"
+                    >
+                      <span className="w-9 h-9 shrink-0 rounded-lg bg-theme-tertiary flex items-center justify-center">
+                        <FileText className="w-4 h-4 text-theme-secondary" />
+                      </span>
+                      <span className="flex-1 min-w-0">
+                        <span className="block truncate text-sm font-medium text-theme-primary">
+                          {file.name}
+                        </span>
+                        <span className="block text-xs text-theme-secondary">
+                          {formatFileSize(file.size)}
+                        </span>
+                      </span>
+                      <span className="flex items-center gap-1.5 shrink-0 text-xs font-medium text-theme-secondary group-hover:text-primary transition-colors md:opacity-0 md:group-hover:opacity-100 md:group-focus-visible:opacity-100">
+                        <Download className="w-4 h-4" />
+                        {t('blog.download')}
+                      </span>
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
 
           <div className="border-t border-theme-color pt-12">
             <h2 className="font-display font-bold text-2xl text-theme-primary mb-8">

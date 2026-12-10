@@ -30,6 +30,7 @@ const RecorderPage = lazy(() => import('@/pages/lab/RecorderPage'))
 const Game2048Page = lazy(() => import('@/pages/lab/Game2048Page'))
 const ReactionPage = lazy(() => import('@/pages/lab/ReactionPage'))
 const Runner3DPage = lazy(() => import('@/pages/lab/Runner3DPage'))
+const AimTrainerPage = lazy(() => import('@/pages/lab/AimTrainerPage'))
 
 function LabFallback() {
   return (
@@ -123,6 +124,7 @@ function AppContent() {
             <Route path="/lab/game/2048" element={<Suspense fallback={<LabFallback />}><Game2048Page /></Suspense>} />
             <Route path="/lab/game/reaction" element={<Suspense fallback={<LabFallback />}><ReactionPage /></Suspense>} />
             <Route path="/lab/game/3d-runner" element={<Suspense fallback={<LabFallback />}><Runner3DPage /></Suspense>} />
+            <Route path="/lab/game/aim-trainer" element={<Suspense fallback={<LabFallback />}><AimTrainerPage /></Suspense>} />
             
             <Route 
               path="/settings" 

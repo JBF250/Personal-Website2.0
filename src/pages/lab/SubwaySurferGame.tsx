@@ -1,8 +1,6 @@
-import { useRef, useEffect, useState, useCallback } from 'react'
+import { useEffect, useRef } from 'react'
 import * as THREE from 'three'
-import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js'
-import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
-import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { gameAudio } from './GameAudioManager'
 
 export type GameState = 'ready' | 'playing' | 'dying' | 'gameover'
@@ -16,2099 +14,1922 @@ export interface GameStats {
   powerups: { shield: number; magnet: number; doubleScore: number; speed: number }
 }
 
-// ==================== 游戏配置常量 ====================
-const CONFIG: {
-  LANE_WIDTH: number
-  LANE_POSITIONS: number[]
-  PLAYER_START_SPEED: number
-  MAX_SPEED: number
-  SPEED_INCREMENT: number
-  JUMP_VELOCITY: number
-  GRAVITY: number
-  SLIDE_DURATION: number
-  SPAWN_INTERVAL: number
-  DESPAWN_Z: number
-  COIN_VALUE: number
-  POWERUP_DURATION: number
-  SHIELD_DURATION: number
-  MAGNET_RANGE: number
-  SPEED_BOOST_DURATION: number
-  BASE_SCORE_PER_SECOND: number
-  TRACK_SEGMENT_LENGTH: number
-  VISIBLE_SEGMENTS: number
-  SCREEN_SHAKE_DURATION: number
-  SCREEN_SHAKE_INTENSITY: number
-} = {
-  LANE_WIDTH: 2.5,
-  LANE_POSITIONS: [-2.5, 0, 2.5],
-  PLAYER_START_SPEED: 15,
-  MAX_SPEED: 55,
-  SPEED_INCREMENT: 0.6,
-  JUMP_VELOCITY: 16,
-  GRAVITY: 45,
-  SLIDE_DURATION: 0.6,
-  SPAWN_INTERVAL: 3.5,
-  DESPAWN_Z: -15,
-  COIN_VALUE: 100,
-  POWERUP_DURATION: 8,
-  SHIELD_DURATION: 5,
-  MAGNET_RANGE: 4,
-  SPEED_BOOST_DURATION: 5,
-  BASE_SCORE_PER_SECOND: 10,
-  TRACK_SEGMENT_LENGTH: 30,
-  VISIBLE_SEGMENTS: 4,
-  SCREEN_SHAKE_DURATION: 0.5,
-  SCREEN_SHAKE_INTENSITY: 0.8,
+type PowerupType = 'shield' | 'magnet' | 'double' | 'speed'
+type ObstacleKind = 'low' | 'high' | 'train' | 'wide' | 'barrel' | 'sweeper'
+
+// ==================== 调参中心 ====================
+const LANE_X = [-2.4, 0, 2.4]
+const TRACK_LEN = 30
+const TRACK_COUNT = 7
+const CITY_COUNT = 7
+
+const C = {
+  gravity: 38,
+  jumpVelocity: 14.2,
+  startSpeed: 17,
+  maxSpeed: 46,
+  speedPerMeter: 0.016,
+  boostMultiplier: 1.42,
+  spawnAhead: 140,
+  initialFrontierZ: -46,
+  playerHalfW: 0.32,
+  playerHalfD: 0.42,
+  standHeight: 1.72,
+  slideHeight: 0.78,
+  trainRoof: 2.2,
+  coinValue: 25,
+  magnetRange: 6.5,
+  laneLambda: 14,
+} as const
+
+// ==================== 小工具 ====================
+const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v)
+const rand = (a: number, b: number) => a + Math.random() * (b - a)
+const randInt = (n: number) => Math.floor(Math.random() * n)
+const pick = <T,>(arr: readonly T[]): T => arr[randInt(arr.length)]
+const shuffle = <T,>(arr: readonly T[]): T[] => {
+  const a = arr.slice()
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = randInt(i + 1)
+    ;[a[i], a[j]] = [a[j], a[i]]
+  }
+  return a
+}
+// 帧率无关的指数平滑
+const damp = (current: number, target: number, lambda: number, dt: number) =>
+  current + (target - current) * (1 - Math.exp(-lambda * dt))
+
+interface ObstacleMeta {
+  kind: ObstacleKind
+  hw: number
+  hd: number
+  yMin: number
+  yMax: number
+  roofY?: number
+  baseX?: number
+  movePhase?: number
+  moveRange?: number
+  moveSpeed?: number
 }
 
-interface SubwaySurferGameProps {
-  onGameStateChange?: (state: GameState) => void
-  onStatsUpdate?: (stats: GameStats) => void
-  onPowerupPickup?: (type: 'shield' | 'magnet' | 'double' | 'speed') => void
-  supabase?: any
-  user?: any
+interface PlayerParts {
+  root: THREE.Group
+  body: THREE.Group
+  legL: THREE.Group
+  legR: THREE.Group
+  armL: THREE.Group
+  armR: THREE.Group
 }
 
-// ==================== 实体创建函数 ====================
-function createPlayer(): THREE.Group {
-  const group = new THREE.Group()
+interface Callbacks {
+  onState: (s: GameState) => void
+  onStats: (s: GameStats) => void
+  onPowerup: (t: PowerupType) => void
+}
 
-  // 身体
-  const body = new THREE.Mesh(
-    new THREE.CapsuleGeometry(0.35, 0.7, 4, 8),
-    new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.5 })
-  )
-  body.position.y = 0.8
-  body.castShadow = true
-  group.add(body)
+// ==================== 粒子池 ====================
+class ParticlePool {
+  readonly points: THREE.Points
+  private readonly max = 160
+  private readonly pos: Float32Array
+  private readonly col: Float32Array
+  private readonly vel: Float32Array
+  private readonly life: Float32Array
+  private cursor = 0
 
-  // 头
-  const head = new THREE.Mesh(
-    new THREE.SphereGeometry(0.28, 16, 16),
-    new THREE.MeshStandardMaterial({ color: 0xffcc99, roughness: 0.6 })
-  )
-  head.position.y = 1.55
-  head.castShadow = true
-  group.add(head)
+  constructor(scene: THREE.Scene) {
+    this.pos = new Float32Array(this.max * 3)
+    this.col = new Float32Array(this.max * 3)
+    this.vel = new Float32Array(this.max * 3)
+    this.life = new Float32Array(this.max)
+    for (let i = 0; i < this.max; i++) this.pos[i * 3 + 1] = -1000
 
-  // 腿
-  const leftLeg = new THREE.Mesh(
-    new THREE.BoxGeometry(0.18, 0.4, 0.18),
-    new THREE.MeshStandardMaterial({ color: 0x1e3a5f })
-  )
-  leftLeg.position.set(-0.15, 0.2, 0)
-  leftLeg.castShadow = true
-  group.add(leftLeg)
-
-  const rightLeg = leftLeg.clone()
-  rightLeg.position.x = 0.15
-  group.add(rightLeg)
-
-  // 手臂
-  const leftArm = new THREE.Mesh(
-    new THREE.BoxGeometry(0.15, 0.5, 0.15),
-    new THREE.MeshStandardMaterial({ color: 0x3b82f6 })
-  )
-  leftArm.position.set(-0.5, 0.9, 0)
-  leftArm.castShadow = true
-  group.add(leftArm)
-
-  const rightArm = leftArm.clone()
-  rightArm.position.x = 0.5
-  group.add(rightArm)
-
-  // 护盾
-  const shield = new THREE.Mesh(
-    new THREE.SphereGeometry(0.9, 32, 32),
-    new THREE.MeshStandardMaterial({
-      color: 0x00aaff,
+    const geo = new THREE.BufferGeometry()
+    geo.setAttribute('position', new THREE.BufferAttribute(this.pos, 3))
+    geo.setAttribute('color', new THREE.BufferAttribute(this.col, 3))
+    const mat = new THREE.PointsMaterial({
+      size: 0.16,
+      vertexColors: true,
       transparent: true,
-      opacity: 0.25,
-      wireframe: false,
-      side: THREE.DoubleSide,
+      opacity: 0.95,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
     })
-  )
-  shield.position.y = 0.9
-  shield.visible = false
-  shield.name = 'shield'
-  group.add(shield)
-
-  return group
-}
-
-function createBarrier(): THREE.Group {
-  const group = new THREE.Group()
-
-  // 横栏（需跳跃）
-  const bar = new THREE.Mesh(
-    new THREE.BoxGeometry(2.2, 0.4, 0.25),
-    new THREE.MeshStandardMaterial({ color: 0xff4444, roughness: 0.7 })
-  )
-  bar.position.y = 1.2
-  bar.castShadow = true
-  group.add(bar)
-
-  // 支柱
-  const postGeo = new THREE.BoxGeometry(0.12, 2, 0.12)
-  const postMat = new THREE.MeshStandardMaterial({ color: 0xcc0000 })
-  const leftPost = new THREE.Mesh(postGeo, postMat)
-  leftPost.position.set(-1.05, 1.2, 0)
-  leftPost.castShadow = true
-  group.add(leftPost)
-
-  const rightPost = new THREE.Mesh(postGeo, postMat)
-  rightPost.position.set(1.05, 1.2, 0)
-  rightPost.castShadow = true
-  group.add(rightPost)
-
-  group.userData.type = 'barrier'
-  group.userData.height = 1.4
-  return group
-}
-
-// 双跑道障碍物 - 横跨两个车道
-function createWideBarrier(): THREE.Group {
-  const group = new THREE.Group()
-
-  // 主体 - 横跨 2 个车道（宽度 = 2 * LANE_WIDTH = 5）
-  const body = new THREE.Mesh(
-    new THREE.BoxGeometry(5.2, 1.0, 0.4),
-    new THREE.MeshStandardMaterial({
-      color: 0xf59e0b,
-      roughness: 0.5,
-      metalness: 0.3,
-    })
-  )
-  body.position.y = 0.6
-  body.castShadow = true
-  group.add(body)
-
-  // 顶部警示条
-  const stripeMat = new THREE.MeshStandardMaterial({
-    color: 0x000000,
-    emissive: 0xff4400,
-    emissiveIntensity: 0.5,
-  })
-  for (let i = -2; i <= 2; i++) {
-    const stripe = new THREE.Mesh(
-      new THREE.BoxGeometry(0.6, 0.1, 0.42),
-      stripeMat
-    )
-    stripe.position.set(i * 0.9, 1.15, 0)
-    group.add(stripe)
+    this.points = new THREE.Points(geo, mat)
+    this.points.frustumCulled = false
+    scene.add(this.points)
   }
 
-  // 支柱
-  const postGeo = new THREE.BoxGeometry(0.15, 0.6, 0.5)
-  const postMat = new THREE.MeshStandardMaterial({ color: 0x374151 })
-  const post1 = new THREE.Mesh(postGeo, postMat)
-  post1.position.set(-2.6, 0.3, 0)
-  post1.castShadow = true
-  group.add(post1)
-  const post2 = new THREE.Mesh(postGeo, postMat)
-  post2.position.set(2.6, 0.3, 0)
-  post2.castShadow = true
-  group.add(post2)
-
-  group.userData.type = 'wideBarrier'
-  return group
-}
-
-function createTrain(): THREE.Group {
-  const group = new THREE.Group()
-
-  // 真实地铁车厢尺寸（单位：米）
-  const W = 2.2   // 宽度（ fits in 2.5m lane ）
-  const H = 2.5   // 高度
-  const L = 7.0   // 长度（一节车厢）
-
-  // 主车身
-  const body = new THREE.Mesh(
-    new THREE.BoxGeometry(W, H, L),
-    new THREE.MeshStandardMaterial({ color: 0x4b5563, roughness: 0.4, metalness: 0.6 })
-  )
-  body.position.y = H / 2
-  body.castShadow = true
-  body.receiveShadow = true
-  group.add(body)
-
-  // 车顶（略窄，营造弧形车顶效果）
-  const roof = new THREE.Mesh(
-    new THREE.BoxGeometry(W * 0.85, 0.2, L * 0.95),
-    new THREE.MeshStandardMaterial({ color: 0x374151, roughness: 0.5, metalness: 0.5 })
-  )
-  roof.position.y = H + 0.1
-  roof.castShadow = true
-  group.add(roof)
-
-  // 侧窗材质（发光蓝玻璃）
-  const winMat = new THREE.MeshStandardMaterial({
-    color: 0x60a5fa,
-    emissive: 0x1e40af,
-    emissiveIntensity: 0.5,
-    roughness: 0.1,
-    metalness: 0.8,
-  })
-
-  // 两侧车窗（沿长度方向均匀分布）
-  const windowCount = 4
-  const windowSpacing = (L - 1.5) / windowCount
-  for (const side of [-1, 1]) {
-    for (let i = 0; i < windowCount; i++) {
-      const win = new THREE.Mesh(
-        new THREE.BoxGeometry(0.05, 0.6, 0.9),
-        winMat
-      )
-      const zPos = -L / 2 + 0.9 + i * windowSpacing
-      win.position.set(side * (W / 2 + 0.01), H * 0.65, zPos)
-      group.add(win)
+  burst(x: number, y: number, z: number, color: number, count: number, spread = 3.2) {
+    const r = ((color >> 16) & 0xff) / 255
+    const g = ((color >> 8) & 0xff) / 255
+    const b = (color & 0xff) / 255
+    for (let n = 0; n < count; n++) {
+      const i = this.cursor
+      this.cursor = (this.cursor + 1) % this.max
+      const i3 = i * 3
+      this.pos[i3] = x + rand(-0.15, 0.15)
+      this.pos[i3 + 1] = y + rand(-0.15, 0.15)
+      this.pos[i3 + 2] = z + rand(-0.15, 0.15)
+      this.vel[i3] = rand(-1, 1) * spread
+      this.vel[i3 + 1] = rand(0.6, 1.4) * spread
+      this.vel[i3 + 2] = rand(-1, 1) * spread
+      this.col[i3] = r
+      this.col[i3 + 1] = g
+      this.col[i3 + 2] = b
+      this.life[i] = rand(0.35, 0.7)
     }
   }
 
-  // 前挡风玻璃（面向玩家方向，+Z 面）
-  const windshield = new THREE.Mesh(
-    new THREE.BoxGeometry(W * 0.7, 0.8, 0.05),
-    winMat
-  )
-  windshield.position.set(0, H * 0.65, L / 2 + 0.01)
-  group.add(windshield)
-
-  // 前车灯（两个，位于前下部）
-  const headlightMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    emissive: 0xffffcc,
-    emissiveIntensity: 1.2,
-  })
-  for (const dx of [-W * 0.3, W * 0.3]) {
-    const hl = new THREE.Mesh(new THREE.SphereGeometry(0.12, 12, 12), headlightMat)
-    hl.position.set(dx, 0.5, L / 2 + 0.05)
-    group.add(hl)
+  update(dt: number, worldMove: number) {
+    let dirty = false
+    for (let i = 0; i < this.max; i++) {
+      if (this.life[i] <= 0) continue
+      const i3 = i * 3
+      this.life[i] -= dt
+      if (this.life[i] <= 0) {
+        this.pos[i3 + 1] = -1000
+        dirty = true
+        continue
+      }
+      this.vel[i3 + 1] -= 9 * dt
+      this.pos[i3] += this.vel[i3] * dt
+      this.pos[i3 + 1] += this.vel[i3 + 1] * dt
+      this.pos[i3 + 2] += this.vel[i3 + 2] * dt + worldMove
+      dirty = true
+    }
+    if (dirty) {
+      const attrs = this.points.geometry.attributes
+      attrs.position.needsUpdate = true
+      attrs.color.needsUpdate = true
+    }
   }
 
-  // 底部裙板
-  const skirt = new THREE.Mesh(
-    new THREE.BoxGeometry(W * 0.95, 0.3, L),
-    new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.7, metalness: 0.3 })
-  )
-  skirt.position.y = 0.15
-  group.add(skirt)
+  dispose() {
+    this.points.geometry.dispose()
+    ;(this.points.material as THREE.Material).dispose()
+    this.points.parent?.remove(this.points)
+  }
+}
 
-  // 侧面黄色装饰条（贯穿全长）
-  for (const side of [-1, 1]) {
-    const stripe = new THREE.Mesh(
-      new THREE.BoxGeometry(0.04, 0.08, L * 0.92),
+// ==================== 游戏主体 ====================
+class RunnerGame {
+  private readonly container: HTMLElement
+  private readonly cb: Callbacks
+
+  private readonly scene!: THREE.Scene
+  private readonly camera!: THREE.PerspectiveCamera
+  private readonly renderer!: THREE.WebGLRenderer
+  private readonly clock = new THREE.Clock()
+  private readonly particles!: ParticlePool
+
+  private raf = 0
+  private disposed = false
+  private state: GameState = 'ready'
+  private resizeObserver: ResizeObserver | null = null
+
+  // 玩家
+  private player!: PlayerParts
+  private proceduralParts: THREE.Object3D[] = []
+  private heroModel: THREE.Group | null = null
+  private mixer: THREE.AnimationMixer | null = null
+  private heroActions: Record<string, THREE.AnimationAction> = {}
+  private heroAction: THREE.AnimationAction | null = null
+  private heroActionName = ''
+  private heroLoading = false
+  private lane = 1
+  private px = 0
+  private py = 0
+  private vy = 0
+  private onGround = true
+  private sliding = false
+  private slideTimer = 0
+  private jumpBuffer = 0
+  private coyote = 0
+  private legPhase = 0
+  private lean = 0
+  private deathT = 0
+
+  // 相机基准（震动叠加在基准上，避免累积漂移）
+  private camX = 0
+  private camY = 4.3
+  private shake = 0
+
+  // 数据
+  private data: {
+    score: number
+    distance: number
+    speed: number
+    coins: number
+    combo: number
+    comboTimer: number
+    statTimer: number
+    powerups: { shield: number; magnet: number; doubleScore: number; speed: number }
+  } = {
+    score: 0,
+    distance: 0,
+    speed: C.startSpeed,
+    coins: 0,
+    combo: 0,
+    comboTimer: 0,
+    statTimer: 0,
+    powerups: { shield: 0, magnet: 0, doubleScore: 0, speed: 0 },
+  }
+
+  // 场景实体
+  private obstacles: THREE.Group[] = []
+  private coins: THREE.Group[] = []
+  private powerups: THREE.Group[] = []
+  private tracks: THREE.Group[] = []
+  private citySegs: THREE.Group[] = []
+  private streaks: THREE.Mesh[] = []
+  private streakMat!: THREE.MeshBasicMaterial
+
+  private frontierZ = C.initialFrontierZ
+  private patternCount = 0
+
+  // 模板与共享资源
+  private templates = new Map<string, THREE.Group>()
+  private sharedGeos: THREE.BufferGeometry[] = []
+  private sharedMats: THREE.Material[] = []
+  private unitBox!: THREE.BoxGeometry
+  private buildingMats: THREE.MeshStandardMaterial[] = []
+  private sleeperGeo!: THREE.BoxGeometry
+  private sleeperMat!: THREE.MeshStandardMaterial
+
+  constructor(container: HTMLElement, cb: Callbacks) {
+    this.container = container
+    this.cb = cb
+
+    const w = Math.max(1, container.clientWidth)
+    const h = Math.max(1, container.clientHeight)
+
+    this.scene = new THREE.Scene()
+    this.camera = new THREE.PerspectiveCamera(62, w / h, 0.1, 320)
+    this.camera.position.set(0, 4.3, 7.6)
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    this.renderer.setSize(w, h)
+    this.renderer.shadowMap.enabled = true
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 1.08
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace
+    this.renderer.domElement.style.touchAction = 'none'
+    container.appendChild(this.renderer.domElement)
+
+    this.unitBox = new THREE.BoxGeometry(1, 1, 1)
+    this.sharedGeos.push(this.unitBox)
+
+    this.setupScene()
+    this.setupTemplates()
+    this.setupPlayer()
+    this.setupTrack()
+    this.setupCity()
+    this.setupStreaks()
+    this.particles = new ParticlePool(this.scene)
+    this.bindInput()
+    this.resetRun()
+    this.state = 'ready'
+
+    this.clock.start()
+    this.raf = requestAnimationFrame(this.loop)
+  }
+
+  // ---------------------------------------------------------------- 场景
+  private mat(color: number, extra: THREE.MeshStandardMaterialParameters = {}) {
+    const m = new THREE.MeshStandardMaterial({ color, ...extra })
+    this.sharedMats.push(m)
+    return m
+  }
+
+  private trackGeo<T extends THREE.BufferGeometry>(g: T): T {
+    this.sharedGeos.push(g)
+    return g
+  }
+
+  private setupScene() {
+    const scene = this.scene
+
+    // 天空渐变
+    const skyCanvas = document.createElement('canvas')
+    skyCanvas.width = 2
+    skyCanvas.height = 256
+    const ctx = skyCanvas.getContext('2d')!
+    const grad = ctx.createLinearGradient(0, 0, 0, 256)
+    grad.addColorStop(0, '#1e5fc4')
+    grad.addColorStop(0.45, '#69b6ef')
+    grad.addColorStop(1, '#ffe3bf')
+    ctx.fillStyle = grad
+    ctx.fillRect(0, 0, 2, 256)
+    const skyTex = new THREE.CanvasTexture(skyCanvas)
+    skyTex.colorSpace = THREE.SRGBColorSpace
+    scene.background = skyTex
+    scene.fog = new THREE.Fog(0xbfe0f5, 95, 205)
+
+    scene.add(new THREE.HemisphereLight(0xbfe3ff, 0x5c6b78, 0.95))
+
+    const sun = new THREE.DirectionalLight(0xfff0d2, 1.7)
+    sun.position.set(-14, 26, 14)
+    sun.castShadow = true
+    sun.shadow.mapSize.set(1024, 1024)
+    sun.shadow.camera.near = 1
+    sun.shadow.camera.far = 70
+    sun.shadow.camera.left = -18
+    sun.shadow.camera.right = 18
+    sun.shadow.camera.top = 18
+    sun.shadow.camera.bottom = -18
+    sun.shadow.bias = -0.0008
+    scene.add(sun)
+    scene.add(sun.target)
+    sun.target.position.set(0, 0, -8)
+
+    // 地面
+    const ground = new THREE.Mesh(
+      this.trackGeo(new THREE.PlaneGeometry(420, 520)),
+      this.mat(0x39424e, { roughness: 1 })
+    )
+    ground.rotation.x = -Math.PI / 2
+    ground.position.set(0, -0.04, -90)
+    ground.receiveShadow = true
+    scene.add(ground)
+
+    // 道床
+    const bed = new THREE.Mesh(
+      this.trackGeo(new THREE.BoxGeometry(9.4, 0.12, 260)),
+      this.mat(0x555c66, { roughness: 1 })
+    )
+    bed.position.set(0, 0, -85)
+    bed.receiveShadow = true
+    scene.add(bed)
+
+    // 静态钢轨（6 根）——保证运动时轨道连续
+    const railMat = this.mat(0x9aa6b2, { metalness: 0.9, roughness: 0.35 })
+    const railGeo = this.trackGeo(new THREE.BoxGeometry(0.09, 0.11, 260))
+    for (const lx of LANE_X) {
+      for (const dx of [-0.72, 0.72]) {
+        const rail = new THREE.Mesh(railGeo, railMat)
+        rail.position.set(lx + dx, 0.12, -85)
+        rail.castShadow = false
+        rail.receiveShadow = true
+        scene.add(rail)
+      }
+    }
+
+    // 两侧路肩
+    const curbMat = this.mat(0x6b7480, { roughness: 0.9 })
+    for (const side of [-1, 1]) {
+      const curb = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.5, 0.42, 260)), curbMat)
+      curb.position.set(side * 4.95, 0.15, -85)
+      curb.receiveShadow = true
+      scene.add(curb)
+    }
+
+    // 云
+    const cloudMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.85, fog: false })
+    this.sharedMats.push(cloudMat)
+    const cloudGeo = this.trackGeo(new THREE.SphereGeometry(1, 7, 5))
+    for (let i = 0; i < 12; i++) {
+      const g = new THREE.Group()
+      const puffs = 3 + randInt(3)
+      for (let p = 0; p < puffs; p++) {
+        const puff = new THREE.Mesh(cloudGeo, cloudMat)
+        puff.position.set(rand(-4, 4), rand(-1, 1), rand(-2, 2))
+        puff.scale.setScalar(rand(1.4, 2.6))
+        g.add(puff)
+      }
+      g.position.set(rand(-110, 110), rand(28, 46), rand(-190, -50))
+      scene.add(g)
+    }
+  }
+
+  // ---------------------------------------------------------------- 玩家
+  private setupPlayer() {
+    const root = new THREE.Group()
+    const body = new THREE.Group()
+    root.add(body)
+
+    const skin = this.mat(0xffd3a8, { roughness: 0.8 })
+    const shirt = this.mat(0x2f6fe4, { roughness: 0.65 })
+    const pants = this.mat(0x22304a, { roughness: 0.8 })
+    const shoe = this.mat(0xf1f5f9, { roughness: 0.6 })
+    const cap = this.mat(0xe8453c, { roughness: 0.6 })
+
+    const add = (parent: THREE.Object3D, mesh: THREE.Mesh) => {
+      mesh.castShadow = true
+      parent.add(mesh)
+      return mesh
+    }
+
+    // 躯干 + 胯部
+    add(body, new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.58, 0.72, 0.34)), shirt)).position.set(0, 1.06, 0)
+    add(body, new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.5, 0.26, 0.32)), pants)).position.set(0, 0.7, 0)
+    // 头 + 帽子
+    add(body, new THREE.Mesh(this.trackGeo(new THREE.SphereGeometry(0.235, 14, 12)), skin)).position.set(0, 1.61, 0)
+    add(
+      body,
+      new THREE.Mesh(
+        this.trackGeo(new THREE.SphereGeometry(0.248, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2)),
+        cap
+      )
+    ).position.set(0, 1.64, 0)
+    add(body, new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.36, 0.055, 0.2)), cap)).position.set(0, 1.6, 0.23)
+
+    const makeLeg = (x: number) => {
+      const pivot = new THREE.Group()
+      pivot.position.set(x, 0.72, 0)
+      add(pivot, new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.19, 0.64, 0.22)), pants)).position.set(0, -0.32, 0)
+      add(pivot, new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.21, 0.11, 0.31)), shoe)).position.set(0, -0.64, 0.05)
+      body.add(pivot)
+      return pivot
+    }
+    const makeArm = (x: number) => {
+      const pivot = new THREE.Group()
+      pivot.position.set(x, 1.32, 0)
+      add(pivot, new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.15, 0.56, 0.16)), shirt)).position.set(0, -0.28, 0)
+      add(pivot, new THREE.Mesh(this.trackGeo(new THREE.SphereGeometry(0.09, 8, 8)), skin)).position.set(0, -0.58, 0)
+      body.add(pivot)
+      return pivot
+    }
+
+    const legL = makeLeg(-0.16)
+    const legR = makeLeg(0.16)
+    const armL = makeArm(-0.37)
+    const armR = makeArm(0.37)
+
+    // 背包，增加辨识度
+    add(body, new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.42, 0.5, 0.2)), this.mat(0x1c7ed6)))
+      .position.set(0, 1.08, -0.27)
+
+    // 记录程序化身体部件，外部动画模型加载完成后隐藏
+    this.proceduralParts = [...body.children]
+
+    // 护盾（拾取后显示）
+    const shieldMat = this.mat(0x38bdf8, {
+      transparent: true,
+      opacity: 0.2,
+      emissive: 0x38bdf8,
+      emissiveIntensity: 0.9,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    })
+    const shield = new THREE.Mesh(this.trackGeo(new THREE.SphereGeometry(0.95, 16, 12)), shieldMat)
+    shield.position.y = 0.95
+    shield.name = 'shield'
+    shield.visible = false
+    body.add(shield)
+
+    this.scene.add(root)
+    this.player = { root, body, legL, legR, armL, armR }
+    this.loadHeroModel()
+  }
+
+  /** 加载免费的 RobotExpressive 动画模型（three.js 官方示例，CC0） */
+  private loadHeroModel() {
+    if (this.heroLoading || this.heroModel) return
+    this.heroLoading = true
+    const loader = new GLTFLoader()
+    loader.load(
+      '/models/RobotExpressive.glb',
+      (gltf) => {
+        if (this.disposed) return
+        const model = gltf.scene
+        model.rotation.y = Math.PI
+        model.updateMatrixWorld(true)
+
+        const box = new THREE.Box3().setFromObject(model)
+        const size = new THREE.Vector3()
+        box.getSize(size)
+        const scale = 1.85 / Math.max(0.001, size.y)
+        model.scale.setScalar(scale)
+        model.updateMatrixWorld(true)
+
+        const scaledBox = new THREE.Box3().setFromObject(model)
+        model.position.y -= scaledBox.min.y
+
+        model.traverse((o) => {
+          if (o instanceof THREE.Mesh) {
+            o.castShadow = true
+            o.receiveShadow = false
+          }
+        })
+
+        this.heroModel = model
+        this.player.body.add(model)
+        for (const part of this.proceduralParts) part.visible = false
+
+        this.mixer = new THREE.AnimationMixer(model)
+        for (const name of ['Idle', 'Running', 'Jump', 'Death'] as const) {
+          const clip = gltf.animations.find((a) => a.name === name)
+          if (clip) this.heroActions[name] = this.mixer.clipAction(clip)
+        }
+        this.setHeroAction('Idle', true)
+      },
+      undefined,
+      () => {
+        // 加载失败时保留程序化角色
+        this.heroLoading = false
+      }
+    )
+  }
+
+  private setHeroAction(name: string, force = false) {
+    if (!this.mixer) return
+    if (!force && this.heroActionName === name) return
+    const next = this.heroActions[name]
+    if (!next) return
+    const prev = this.heroAction
+    next.reset().setEffectiveTimeScale(1).setEffectiveWeight(1).fadeIn(0.16).play()
+    if (prev && prev !== next) prev.fadeOut(0.2)
+    this.heroAction = next
+    this.heroActionName = name
+  }
+
+  // ---------------------------------------------------------------- 模板
+  private setupTemplates() {
+    this.templates.set('low', this.makeLowBarrier())
+    this.templates.set('barrel', this.makeBarrel())
+    this.templates.set('sweeper', this.makeSweeper())
+    this.templates.set('high', this.makeHighGate())
+    this.templates.set('wide', this.makeWideBarrier())
+    for (const len of [12, 16, 20]) this.templates.set(`train${len}`, this.makeTrain(len))
+    this.templates.set('coin', this.makeCoin())
+    for (const t of ['shield', 'magnet', 'double', 'speed'] as PowerupType[]) {
+      this.templates.set(`pw_${t}`, this.makePowerup(t))
+    }
+  }
+
+  private makeLowBarrier(): THREE.Group {
+    const g = new THREE.Group()
+    const board = new THREE.Mesh(
+      this.trackGeo(new THREE.BoxGeometry(2.0, 0.52, 0.22)),
+      this.mat(0xef4444, { roughness: 0.55, emissive: 0x5a0b0b, emissiveIntensity: 0.4 })
+    )
+    board.position.y = 0.68
+    board.castShadow = true
+    g.add(board)
+
+    const stripeMat = this.mat(0xfef3c7, { emissive: 0xfbbf24, emissiveIntensity: 0.35 })
+    for (let i = -1; i <= 1; i++) {
+      const s = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.34, 0.53, 0.24)), stripeMat)
+      s.position.set(i * 0.58, 0.68, 0)
+      g.add(s)
+    }
+    const legMat = this.mat(0x475569, { roughness: 0.8 })
+    for (const x of [-0.82, 0.82]) {
+      const leg = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.11, 0.72, 0.14)), legMat)
+      leg.position.set(x, 0.36, 0)
+      leg.castShadow = true
+      g.add(leg)
+    }
+    return g
+  }
+
+  private makeWideBarrier(): THREE.Group {
+    const g = new THREE.Group()
+    const board = new THREE.Mesh(
+      this.trackGeo(new THREE.BoxGeometry(4.5, 0.62, 0.24)),
+      this.mat(0xf59e0b, { roughness: 0.5, emissive: 0x6b3a00, emissiveIntensity: 0.35 })
+    )
+    board.position.y = 0.72
+    board.castShadow = true
+    g.add(board)
+    const stripeMat = this.mat(0x111827, {})
+    for (let i = -3; i <= 3; i++) {
+      const s = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.36, 0.63, 0.26)), stripeMat)
+      s.position.set(i * 0.62, 0.72, 0)
+      g.add(s)
+    }
+    return g
+  }
+
+  private makeHighGate(): THREE.Group {
+    const g = new THREE.Group()
+    const postMat = this.mat(0x1f2937, { metalness: 0.5, roughness: 0.5 })
+    for (const x of [-1.08, 1.08]) {
+      const post = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.14, 3.2, 0.14)), postMat)
+      post.position.set(x, 1.6, 0)
+      post.castShadow = true
+      g.add(post)
+    }
+    // 需要滑铲通过的横梁
+    const beam = new THREE.Mesh(
+      this.trackGeo(new THREE.BoxGeometry(2.24, 0.34, 0.3)),
+      this.mat(0xf59e0b, { emissive: 0xb45309, emissiveIntensity: 0.55 })
+    )
+    beam.position.y = 1.55
+    beam.castShadow = true
+    g.add(beam)
+
+    const stripeMat = this.mat(0x111827, {})
+    for (let i = -2; i <= 2; i++) {
+      const s = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.26, 0.35, 0.32)), stripeMat)
+      s.position.set(i * 0.45, 1.55, 0)
+      g.add(s)
+    }
+
+    // 上部围栏（阻止玩家直接跳过）
+    const fence = new THREE.Mesh(
+      this.trackGeo(new THREE.BoxGeometry(2.2, 1.4, 0.08)),
       new THREE.MeshStandardMaterial({
         color: 0xfbbf24,
+        transparent: true,
+        opacity: 0.32,
+        side: THREE.DoubleSide,
         emissive: 0xfbbf24,
-        emissiveIntensity: 0.4,
+        emissiveIntensity: 0.25,
       })
     )
-    stripe.position.set(side * (W / 2 + 0.01), 0.55, 0)
-    group.add(stripe)
+    this.sharedMats.push(fence.material as THREE.Material)
+    fence.position.y = 2.42
+    g.add(fence)
+
+    const top = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(2.26, 0.12, 0.16)), postMat)
+    top.position.y = 3.14
+    g.add(top)
+    return g
   }
 
-  // 前部警示灯条
-  const frontStripe = new THREE.Mesh(
-    new THREE.BoxGeometry(W * 0.9, 0.06, 0.04),
-    new THREE.MeshStandardMaterial({
-      color: 0xfbbf24,
-      emissive: 0xfbbf24,
-      emissiveIntensity: 0.5,
-    })
-  )
-  frontStripe.position.set(0, 0.55, L / 2 + 0.02)
-  group.add(frontStripe)
+  private makeTrain(length: number): THREE.Group {
+    const g = new THREE.Group()
+    const W = 2.24
+    const H = C.trainRoof
+    const bodyMat = this.mat(0xe2e8f0, { roughness: 0.42, metalness: 0.35 })
+    const darkMat = this.mat(0x334155, { roughness: 0.6, metalness: 0.4 })
+    const glassMat = this.mat(0x1e3a8a, { emissive: 0x1d4ed8, emissiveIntensity: 0.55, roughness: 0.15, metalness: 0.8 })
+    const stripeMat = this.mat(0xfbbf24, { emissive: 0xf59e0b, emissiveIntensity: 0.4 })
 
-  group.userData.type = 'train'
-  group.userData.height = H
-  group.userData.length = L
-  return group
-}
+    const under = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(W * 0.94, 0.42, length)), darkMat)
+    under.position.y = 0.21
+    under.castShadow = true
+    g.add(under)
 
-function createHighBar(): THREE.Group {
-  const group = new THREE.Group()
+    const body = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(W, H - 0.42, length)), bodyMat)
+    body.position.y = 0.42 + (H - 0.42) / 2
+    body.castShadow = true
+    body.receiveShadow = true
+    g.add(body)
 
-  // 高空横杆（需滑铲通过）
-  const bar = new THREE.Mesh(
-    new THREE.BoxGeometry(2.2, 0.3, 0.25),
-    new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.5 })
-  )
-  bar.position.y = 2.2
-  bar.castShadow = true
-  group.add(bar)
+    // 顶部圆角条
+    const roof = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(W * 0.9, 0.14, length * 0.98)), darkMat)
+    roof.position.y = H + 0.06
+    g.add(roof)
 
-  const supportGeo = new THREE.BoxGeometry(0.1, 2.8, 0.1)
-  const supportMat = new THREE.MeshStandardMaterial({ color: 0xd97706 })
-  const leftSupport = new THREE.Mesh(supportGeo, supportMat)
-  leftSupport.position.set(-1.05, 1.4, 0)
-  leftSupport.castShadow = true
-  group.add(leftSupport)
-
-  const rightSupport = new THREE.Mesh(supportGeo, supportMat)
-  rightSupport.position.set(1.05, 1.4, 0)
-  rightSupport.castShadow = true
-  group.add(rightSupport)
-
-  group.userData.type = 'highBar'
-  group.userData.height = 1.8
-  return group
-}
-
-// 移动障碍物 - 在两个车道间来回滑动
-function createMovingBarrier(): THREE.Group {
-  const group = new THREE.Group()
-
-  const body = new THREE.Mesh(
-    new THREE.BoxGeometry(1.2, 1.6, 0.4),
-    new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.4, metalness: 0.4, emissive: 0xff0000, emissiveIntensity: 0.2 })
-  )
-  body.position.y = 0.9
-  body.castShadow = true
-  group.add(body)
-
-  // 警示条纹
-  for (let i = -1; i <= 1; i++) {
-    const stripe = new THREE.Mesh(
-      new THREE.BoxGeometry(0.3, 1.5, 0.42),
-      new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0xfbbf24, emissiveIntensity: 0.4 })
-    )
-    stripe.position.set(i * 0.4, 0.9, 0)
-    group.add(stripe)
-  }
-
-  // 底部移动箭头指示器
-  const arrowMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xff4444, emissiveIntensity: 0.6 })
-  const arrow1 = new THREE.Mesh(new THREE.ConeGeometry(0.2, 0.4, 4), arrowMat)
-  arrow1.position.set(-0.6, 0.3, 0)
-  arrow1.rotation.z = Math.PI / 2
-  group.add(arrow1)
-  const arrow2 = new THREE.Mesh(new THREE.ConeGeometry(0.2, 0.4, 4), arrowMat)
-  arrow2.position.set(0.6, 0.3, 0)
-  arrow2.rotation.z = -Math.PI / 2
-  group.add(arrow2)
-
-  group.userData.type = 'movingBarrier'
-  group.userData.height = 1.7
-  return group
-}
-
-// 滚桶障碍物 - 需跳跃或换道，圆柱体沿道路滚动
-function createRollingBarrel(): THREE.Group {
-  const group = new THREE.Group()
-
-  const barrel = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.55, 0.55, 1.4, 16),
-    new THREE.MeshStandardMaterial({ color: 0x854d0e, roughness: 0.7, metalness: 0.2 })
-  )
-  barrel.rotation.z = Math.PI / 2
-  barrel.position.y = 0.6
-  barrel.castShadow = true
-  group.add(barrel)
-
-  // 金属环
-  for (let i = -1; i <= 1; i += 2) {
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(0.58, 0.06, 8, 20),
-      new THREE.MeshStandardMaterial({ color: 0x78716c, metalness: 0.9, roughness: 0.3 })
-    )
-    ring.position.set(i * 0.55, 0.6, 0)
-    group.add(ring)
-  }
-
-  group.userData.type = 'rollingBarrel'
-  group.userData.height = 1.2
-  return group
-}
-
-function createCoin(): THREE.Group {
-  const group = new THREE.Group()
-  const mesh = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.3, 0.3, 0.08, 20),
-    new THREE.MeshStandardMaterial({
-      color: 0xffd700,
-      metalness: 0.9,
-      roughness: 0.15,
-      emissive: 0xff8800,
-      emissiveIntensity: 0.3,
-    })
-  )
-  mesh.rotation.x = Math.PI / 2
-  mesh.castShadow = true
-  group.add(mesh)
-  group.userData.type = 'coin'
-  return group
-}
-
-function createPowerup(type: 'shield' | 'magnet' | 'double' | 'speed'): THREE.Group {
-  const group = new THREE.Group()
-
-  let color: number
-  let inner: THREE.Mesh
-
-  switch (type) {
-    case 'shield': {
-      color = 0x00aaff
-      // 盾牌造型：扁圆弧 + 中心凸起
-      const shieldGeo = new THREE.CylinderGeometry(0.48, 0.48, 0.1, 16)
-      inner = new THREE.Mesh(shieldGeo, new THREE.MeshStandardMaterial({
-        color,
-        metalness: 0.8,
-        roughness: 0.15,
-        emissive: color,
-        emissiveIntensity: 0.5,
-      }))
-      // 盾牌中央十字纹
-      const crossV = new THREE.Mesh(
-        new THREE.BoxGeometry(0.08, 0.5, 0.06),
-        new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.3 })
-      )
-      const crossH = new THREE.Mesh(
-        new THREE.BoxGeometry(0.5, 0.08, 0.06),
-        new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.3 })
-      )
-      inner.add(crossV, crossH)
-      break
+    // 侧面窗户
+    const winZ = Math.max(2, Math.floor(length / 2.4))
+    for (const side of [-1, 1]) {
+      for (let i = 0; i < winZ; i++) {
+        const z = -length / 2 + 1.2 + (i * (length - 2.4)) / Math.max(1, winZ - 1)
+        const win = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.06, 0.62, 1.05)), glassMat)
+        win.position.set(side * (W / 2 + 0.005), 1.52, z)
+        g.add(win)
+      }
+      const stripe = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.05, 0.13, length * 0.92)), stripeMat)
+      stripe.position.set(side * (W / 2 + 0.01), 0.95, 0)
+      g.add(stripe)
     }
-    case 'magnet': {
-      color = 0xff00aa
-      // U形磁铁：圆环切掉一段 + 两个端头加厚
-      const magGroup = new THREE.Group()
-      const ringGeo = new THREE.TorusGeometry(0.4, 0.11, 8, 24, Math.PI)
-      const ring = new THREE.Mesh(ringGeo, new THREE.MeshStandardMaterial({
-        color,
-        metalness: 0.8,
-        roughness: 0.2,
-        emissive: color,
-        emissiveIntensity: 0.4,
-      }))
-      magGroup.add(ring)
-      // 两端磁极方块
-      const poleGeo = new THREE.BoxGeometry(0.15, 0.2, 0.15)
-      const nPole = new THREE.Mesh(poleGeo, new THREE.MeshStandardMaterial({ color: 0xff4444, emissive: 0xff4444, emissiveIntensity: 0.5 }))
-      nPole.position.set(0.4, 0, 0)
-      const sPole = new THREE.Mesh(poleGeo, new THREE.MeshStandardMaterial({ color: 0x4444ff, emissive: 0x4444ff, emissiveIntensity: 0.5 }))
-      sPole.position.set(-0.4, 0, 0)
-      magGroup.add(nPole, sPole)
-      inner = magGroup as unknown as THREE.Mesh
-      group.add(inner)
-      group.userData.type = 'powerup'
-      group.userData.powerupType = type
-      return group
+
+    // 车头（面向玩家的一侧是 +z）
+    const windshield = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(W * 0.72, 0.78, 0.06)), glassMat)
+    windshield.position.set(0, 1.6, length / 2 + 0.005)
+    g.add(windshield)
+
+    const lightMat = this.mat(0xfffbe6, { emissive: 0xfff2b0, emissiveIntensity: 1.4 })
+    for (const x of [-0.62, 0.62]) {
+      const light = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.3, 0.16, 0.05)), lightMat)
+      light.position.set(x, 0.78, length / 2 + 0.02)
+      g.add(light)
     }
-    case 'double': {
-      color = 0x00ff00
-      // x2 造型：Canvas 纹理贴在平面上
+
+    // 车轮
+    const wheelGeo = this.trackGeo(new THREE.CylinderGeometry(0.26, 0.26, 0.16, 10))
+    for (const side of [-1, 1]) {
+      for (const dz of [-length / 2 + 1.6, length / 2 - 1.6]) {
+        const wheel = new THREE.Mesh(wheelGeo, darkMat)
+        wheel.rotation.z = Math.PI / 2
+        wheel.position.set(side * (W / 2 - 0.02), 0.26, dz)
+        g.add(wheel)
+      }
+    }
+    return g
+  }
+
+  private makeBarrel(): THREE.Group {
+    const g = new THREE.Group()
+    const barrel = new THREE.Mesh(
+      this.trackGeo(new THREE.CylinderGeometry(0.56, 0.56, 1.16, 16)),
+      this.mat(0xb45309, { roughness: 0.6, metalness: 0.25 })
+    )
+    barrel.rotation.z = Math.PI / 2
+    barrel.position.y = 0.56
+    barrel.castShadow = true
+    g.add(barrel)
+    const ringMat = this.mat(0x78716c, { metalness: 0.85, roughness: 0.3 })
+    for (const x of [-0.42, 0.42]) {
+      const ring = new THREE.Mesh(this.trackGeo(new THREE.TorusGeometry(0.57, 0.055, 8, 18)), ringMat)
+      ring.position.set(x, 0.56, 0)
+      ring.rotation.y = Math.PI / 2
+      g.add(ring)
+    }
+    return g
+  }
+
+  private makeSweeper(): THREE.Group {
+    const g = new THREE.Group()
+    const board = new THREE.Mesh(
+      this.trackGeo(new THREE.BoxGeometry(1.35, 1.5, 0.24)),
+      this.mat(0xdc2626, { emissive: 0x7f1d1d, emissiveIntensity: 0.5 })
+    )
+    board.position.y = 0.85
+    board.castShadow = true
+    g.add(board)
+    const stripeMat = this.mat(0xfde68a, { emissive: 0xfbbf24, emissiveIntensity: 0.5 })
+    for (let i = -1; i <= 1; i++) {
+      const s = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.28, 1.36, 0.26)), stripeMat)
+      s.position.set(i * 0.4, 0.85, 0)
+      g.add(s)
+    }
+    const baseMat = this.mat(0x1f2937, {})
+    const base = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(1.4, 0.16, 0.5)), baseMat)
+    base.position.y = 0.08
+    g.add(base)
+    return g
+  }
+
+  private makeCoin(): THREE.Group {
+    const g = new THREE.Group()
+    const coin = new THREE.Mesh(
+      this.trackGeo(new THREE.CylinderGeometry(0.27, 0.27, 0.07, 18)),
+      this.mat(0xffd54a, { metalness: 0.85, roughness: 0.18, emissive: 0xff9f1c, emissiveIntensity: 0.55 })
+    )
+    coin.rotation.x = Math.PI / 2
+    coin.castShadow = true
+    g.add(coin)
+    return g
+  }
+
+  private makePowerup(type: PowerupType): THREE.Group {
+    const g = new THREE.Group()
+    if (type === 'shield') {
+      const m = this.mat(0x38bdf8, { emissive: 0x0ea5e9, emissiveIntensity: 0.8, metalness: 0.7, roughness: 0.2 })
+      g.add(new THREE.Mesh(this.trackGeo(new THREE.OctahedronGeometry(0.42, 0)), m))
+    } else if (type === 'magnet') {
+      const m = this.mat(0xff2d95, { emissive: 0xd6006f, emissiveIntensity: 0.7, metalness: 0.7, roughness: 0.25 })
+      const ring = new THREE.Mesh(this.trackGeo(new THREE.TorusGeometry(0.36, 0.13, 8, 20, Math.PI)), m)
+      g.add(ring)
+      const poleMatN = this.mat(0xef4444, { emissive: 0xef4444, emissiveIntensity: 0.6 })
+      const poleMatS = this.mat(0x3b82f6, { emissive: 0x3b82f6, emissiveIntensity: 0.6 })
+      const pn = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.16, 0.22, 0.16)), poleMatN)
+      pn.position.set(0.36, 0, 0)
+      const ps = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.16, 0.22, 0.16)), poleMatS)
+      ps.position.set(-0.36, 0, 0)
+      g.add(pn, ps)
+    } else if (type === 'double') {
       const canvas = document.createElement('canvas')
       canvas.width = 128
       canvas.height = 128
       const ctx = canvas.getContext('2d')!
-      ctx.fillStyle = '#00ff00'
-      ctx.font = 'bold 72px sans-serif'
+      ctx.fillStyle = '#052e16'
+      ctx.fillRect(0, 0, 128, 128)
+      ctx.fillStyle = '#4ade80'
+      ctx.font = 'bold 74px sans-serif'
       ctx.textAlign = 'center'
       ctx.textBaseline = 'middle'
-      ctx.fillText('x2', 64, 64)
+      ctx.fillText('x2', 64, 68)
       const tex = new THREE.CanvasTexture(canvas)
-      tex.minFilter = THREE.LinearFilter
-      const planeGeo = new THREE.PlaneGeometry(0.9, 0.7)
-      inner = new THREE.Mesh(planeGeo, new THREE.MeshStandardMaterial({
+      tex.colorSpace = THREE.SRGBColorSpace
+      const m = new THREE.MeshStandardMaterial({
         map: tex,
-        emissive: color,
-        emissiveIntensity: 0.6,
+        emissive: 0x22c55e,
+        emissiveIntensity: 0.7,
         side: THREE.DoubleSide,
-        transparent: true,
-      }))
-      break
+      })
+      this.sharedMats.push(m)
+      g.add(new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.78, 0.78, 0.12)), m))
+    } else {
+      const m = this.mat(0xff7a18, { emissive: 0xff5a00, emissiveIntensity: 0.85, metalness: 0.5, roughness: 0.3 })
+      const cone = new THREE.Mesh(this.trackGeo(new THREE.ConeGeometry(0.36, 0.8, 6)), m)
+      cone.rotation.x = Math.PI
+      g.add(cone)
     }
-    case 'speed': {
-      color = 0xff6600
-      const coneGeo = new THREE.ConeGeometry(0.4, 0.8, 6)
-      inner = new THREE.Mesh(coneGeo, new THREE.MeshStandardMaterial({
-        color,
-        metalness: 0.6,
-        roughness: 0.3,
-        emissive: color,
-        emissiveIntensity: 0.5,
-      }))
-      break
-    }
+    return g
   }
 
-  inner!.castShadow = true
-  group.add(inner!)
-  group.userData.type = 'powerup'
-  group.userData.powerupType = type
-  return group
-}
-
-function createTrackSegment(): THREE.Group {
-  const group = new THREE.Group()
-
-  // 跑道
-  const track = new THREE.Mesh(
-    new THREE.PlaneGeometry(CONFIG.LANE_WIDTH * 3, CONFIG.TRACK_SEGMENT_LENGTH),
-    new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.9 })
-  )
-  track.rotation.x = -Math.PI / 2
-  track.receiveShadow = true
-  group.add(track)
-
-  // 车道线（虚线效果）
-  const lineMat = new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0xfbbf24, emissiveIntensity: 0.5 })
-  for (let i = 1; i <= 2; i++) {
-    const xPos = -CONFIG.LANE_WIDTH * 1.5 + CONFIG.LANE_WIDTH * i
-    for (let j = 0; j < 8; j++) {
-      const line = new THREE.Mesh(
-        new THREE.BoxGeometry(0.05, 0.02, 1.5),
-        lineMat
-      )
-      line.position.set(xPos, 0.01, -CONFIG.TRACK_SEGMENT_LENGTH / 2 + j * (CONFIG.TRACK_SEGMENT_LENGTH / 8) + 1)
-      group.add(line)
+  // ---------------------------------------------------------------- 轨道 / 城市
+  private setupTrack() {
+    this.sleeperGeo = this.trackGeo(new THREE.BoxGeometry(2.0, 0.09, 0.36))
+    this.sleeperMat = this.mat(0x6b4f3a, { roughness: 0.95 })
+    for (let i = 0; i < TRACK_COUNT; i++) {
+      const seg = this.makeTrackSegment()
+      seg.position.z = TRACK_LEN / 2 - i * TRACK_LEN
+      this.scene.add(seg)
+      this.tracks.push(seg)
     }
   }
 
-  // 两侧路缘
-  const curbMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.8 })
-  for (const side of [-1, 1]) {
-    const curb = new THREE.Mesh(
-      new THREE.BoxGeometry(0.4, 0.15, CONFIG.TRACK_SEGMENT_LENGTH),
-      curbMat
-    )
-    curb.position.set(side * CONFIG.LANE_WIDTH * 1.7 - side * 0.15, 0.08, 0)
-    curb.receiveShadow = true
-    group.add(curb)
-  }
-
-  return group
-}
-
-// ==================== 城市环境创建 ====================
-// 性能优化：使用 CanvasTexture 在建筑表面绘制窗户，
-// 避免每个窗户创建独立 mesh（原来一栋楼可能有数百个 mesh）
-
-const BUILDING_COLORS = [
-  0xcbd5e1, 0x94a3b8, 0xb0bec5, 0xa8a29e, 0x9ca3af,
-  0xd6d3d1, 0xe7e5e4, 0xa3a3a3, 0xb8c5d6, 0x9eb8d6,
-]
-
-// 共享几何体 - 避免每栋楼创建新 BoxGeometry
-const sharedBuildingGeo = new THREE.BoxGeometry(1, 1, 1)
-
-// 生成带窗户的纹理（一栋楼复用一张）
-function makeWindowTexture(width: number, height: number, baseColor: number): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas')
-  canvas.width = 64
-  canvas.height = 128
-  const ctx = canvas.getContext('2d')!
-
-  // 建筑底色
-  const hex = '#' + baseColor.toString(16).padStart(6, '0')
-  ctx.fillStyle = hex
-  ctx.fillRect(0, 0, 64, 128)
-
-  // 窗户网格
-  const cols = Math.max(2, Math.floor(width / 0.6))
-  const rows = Math.max(3, Math.floor(height / 0.8))
-  const padX = 4
-  const padY = 4
-  const winW = (64 - padX * (cols + 1)) / cols
-  const winH = (128 - padY * (rows + 1)) / rows
-
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const lit = Math.random() < 0.55
-      if (lit) {
-        // 亮窗 - 暖色（白天反光玻璃）
-        const shade = 0.5 + Math.random() * 0.5
-        ctx.fillStyle = `rgba(${Math.floor(180 + shade * 60)}, ${Math.floor(200 + shade * 50)}, ${Math.floor(220 + shade * 35)}, 1)`
-      } else {
-        // 暗窗
-        ctx.fillStyle = '#3b4252'
+  private makeTrackSegment(): THREE.Group {
+    const g = new THREE.Group()
+    const perLane = 20
+    const inst = new THREE.InstancedMesh(this.sleeperGeo, this.sleeperMat, perLane * LANE_X.length)
+    inst.receiveShadow = true
+    const m = new THREE.Matrix4()
+    let idx = 0
+    for (const lx of LANE_X) {
+      for (let i = 0; i < perLane; i++) {
+        m.makeTranslation(lx, 0.06, -TRACK_LEN / 2 + i * (TRACK_LEN / perLane))
+        inst.setMatrixAt(idx++, m)
       }
-      const x = padX + c * (winW + padX)
-      const y = padY + r * (winH + padY)
-      ctx.fillRect(x, y, winW, winH)
+    }
+    inst.instanceMatrix.needsUpdate = true
+    g.add(inst)
+    return g
+  }
+
+  private setupCity() {
+    const palette = [0x8fa4b8, 0xb0bcc9, 0x9fb0c4, 0x7f93a8]
+    for (const base of palette) {
+      const canvas = document.createElement('canvas')
+      canvas.width = 64
+      canvas.height = 128
+      const ctx = canvas.getContext('2d')!
+      const hex = '#' + base.toString(16).padStart(6, '0')
+      ctx.fillStyle = hex
+      ctx.fillRect(0, 0, 64, 128)
+      for (let y = 6; y < 122; y += 12) {
+        for (let x = 5; x < 60; x += 12) {
+          ctx.fillStyle = Math.random() < 0.55 ? '#ffe9a8' : 'rgba(20,32,48,0.55)'
+          ctx.fillRect(x, y, 7, 6)
+        }
+      }
+      const tex = new THREE.CanvasTexture(canvas)
+      tex.colorSpace = THREE.SRGBColorSpace
+      const mat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.85 })
+      this.sharedMats.push(mat)
+      this.buildingMats.push(mat)
+    }
+
+    for (let i = 0; i < CITY_COUNT; i++) {
+      const seg = this.makeCitySegment()
+      seg.position.z = TRACK_LEN / 2 - i * TRACK_LEN
+      this.scene.add(seg)
+      this.citySegs.push(seg)
     }
   }
-  const tex = new THREE.CanvasTexture(canvas)
-  tex.magFilter = THREE.NearestFilter
-  return tex
-}
 
-function createBuilding(): THREE.Group {
-  const group = new THREE.Group()
+  private makeCitySegment(): THREE.Group {
+    const g = new THREE.Group()
+    for (const side of [-1, 1]) {
+      let z = -TRACK_LEN / 2
+      while (z < TRACK_LEN / 2 - 3) {
+        const w = rand(4, 9)
+        const d = rand(5, 9)
+        const h = rand(9, 30)
+        const b = new THREE.Mesh(this.unitBox, pick(this.buildingMats))
+        b.scale.set(w, h, d)
+        b.position.set(side * rand(9.5, 13) + side * (w / 2), h / 2, z + d / 2)
+        b.castShadow = false
+        b.receiveShadow = true
+        g.add(b)
+        z += d + rand(1, 4)
+      }
+    }
 
-  const width = 2 + Math.random() * 2.5
-  const depth = 2 + Math.random() * 2
-  const height = 4 + Math.random() * 18
-
-  const color = BUILDING_COLORS[Math.floor(Math.random() * BUILDING_COLORS.length)]
-  const winTex = makeWindowTexture(width, height, color)
-
-  // 用一个 Box + 纹理材质代替无数窗户 mesh
-  const mat = new THREE.MeshStandardMaterial({
-    map: winTex,
-    color: 0xffffff,
-    roughness: 0.6 + Math.random() * 0.2,
-    metalness: 0.1 + Math.random() * 0.2,
-  })
-  const body = new THREE.Mesh(sharedBuildingGeo, mat)
-  body.scale.set(width, height, depth)
-  body.position.y = height / 2
-  body.castShadow = true
-  body.receiveShadow = true
-  group.add(body)
-
-  // 顶部装饰
-  if (Math.random() < 0.5) {
-    const roof = new THREE.Mesh(
-      sharedBuildingGeo,
-      new THREE.MeshStandardMaterial({ color: 0x4b5563 })
-    )
-    roof.scale.set(width * 0.4, 0.5, depth * 0.4)
-    roof.position.y = height + 0.25
-    roof.castShadow = true
-    group.add(roof)
+    // 龙门架，增加纵深与速度感
+    const poleMat = this.mat(0x3f4a56, { metalness: 0.6, roughness: 0.5 })
+    for (const x of [-5.6, 5.6]) {
+      const pole = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.34, 7.4, 0.34)), poleMat)
+      pole.position.set(x, 3.7, 0)
+      g.add(pole)
+    }
+    const beam = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(11.6, 0.42, 0.5)), poleMat)
+    beam.position.set(0, 7.3, 0)
+    g.add(beam)
+    const lampMat = this.mat(0xfff4c2, { emissive: 0xffe08a, emissiveIntensity: 1.1 })
+    for (const x of [-2.4, 0, 2.4]) {
+      const lamp = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.5, 0.12, 0.3)), lampMat)
+      lamp.position.set(x, 7.02, 0)
+      g.add(lamp)
+    }
+    return g
   }
 
-  group.userData.type = 'building'
-  group.userData.width = width
-  group.userData.depth = depth
-  return group
-}
-
-function createStreetLight(): THREE.Group {
-  const group = new THREE.Group()
-
-  // 灯柱 - 共享几何体
-  const pole = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.05, 0.08, 3, 8),
-    new THREE.MeshStandardMaterial({ color: 0x374151, metalness: 0.8, roughness: 0.3 })
-  )
-  pole.position.y = 1.5
-  pole.castShadow = true
-  group.add(pole)
-
-  // 灯头
-  const arm = new THREE.Mesh(
-    new THREE.BoxGeometry(0.4, 0.05, 0.05),
-    new THREE.MeshStandardMaterial({ color: 0x374151 })
-  )
-  arm.position.set(0.2, 2.9, 0)
-  group.add(arm)
-
-  const lamp = new THREE.Mesh(
-    new THREE.SphereGeometry(0.15, 8, 8),
-    new THREE.MeshStandardMaterial({
-      color: 0xfff4e0,
-      emissive: 0xfff4e0,
-      emissiveIntensity: 0.3, // 白天降低发光强度
+  private setupStreaks() {
+    this.streakMat = new THREE.MeshBasicMaterial({
+      color: 0xdff3ff,
+      transparent: true,
+      opacity: 0.0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
     })
-  )
-  lamp.position.set(0.4, 2.85, 0)
-  group.add(lamp)
-
-  // 不再使用 PointLight - 这是性能杀手（每个路灯一个动态光源）
-  // 仅保留 emissive 材质模拟灯泡外观
-
-  group.userData.type = 'streetLight'
-  return group
-}
-
-function createCitySegment(): { group: THREE.Group } {
-  const group = new THREE.Group()
-
-  const segmentLength = CONFIG.TRACK_SEGMENT_LENGTH
-  const laneEdge = CONFIG.LANE_WIDTH * 1.5 // 跑道边缘 x = ±3.75
-
-  // 建筑布局：严格在跑道外侧
-  // 每侧: 前排 (离跑道近) 和 后排 (更远)
-  for (const side of [-1, 1]) {
-    // 前排建筑 - 紧邻跑道外
-    const frontCount = 2 + Math.floor(Math.random() * 2)
-    for (let i = 0; i < frontCount; i++) {
-      const building = createBuilding()
-      // 确保在跑道外至少 0.5 单位
-      const xPos = side * (laneEdge + 0.5 + building.userData.depth / 2 + Math.random() * 1.5)
-      // 沿 Z 均匀分布在 segment 范围内
-      const zOffset = ((i + 0.5) / frontCount - 0.5) * segmentLength * 0.85
-      building.position.set(xPos, 0, zOffset)
-      group.add(building)
-    }
-
-    // 后排建筑 - 更远更高
-    const backCount = 1 + Math.floor(Math.random() * 2)
-    for (let i = 0; i < backCount; i++) {
-      const building = createBuilding()
-      const xPos = side * (laneEdge + 6 + Math.random() * 3)
-      const zOffset = ((i + 0.5) / backCount - 0.5) * segmentLength * 0.7
-      building.position.set(xPos, 0, zOffset)
-      group.add(building)
+    this.sharedMats.push(this.streakMat)
+    const geo = this.trackGeo(new THREE.BoxGeometry(0.045, 0.045, 6))
+    for (let i = 0; i < 26; i++) {
+      const mesh = new THREE.Mesh(geo, this.streakMat)
+      mesh.position.set(rand(-9, 9), rand(1.2, 7), rand(-90, -6))
+      mesh.visible = false
+      this.scene.add(mesh)
+      this.streaks.push(mesh)
     }
   }
 
-  // 路灯 - 固定在跑道边缘，与建筑 Z 错开
-  for (const side of [-1, 1]) {
-    const light = createStreetLight()
-    // 路灯放在跑道边，绝不能和建筑重叠
-    light.position.set(side * (laneEdge + 0.3), 0, -segmentLength * 0.3)
-    light.rotation.y = side > 0 ? Math.PI : 0 // 灯头朝向跑道
-    group.add(light)
+  // ---------------------------------------------------------------- 输入
+  private bindInput() {
+    const onKey = (e: KeyboardEvent) => {
+      if (this.state !== 'playing') return
+      switch (e.key) {
+        case 'ArrowLeft':
+        case 'a':
+        case 'A':
+          e.preventDefault()
+          this.changeLane(-1)
+          break
+        case 'ArrowRight':
+        case 'd':
+        case 'D':
+          e.preventDefault()
+          this.changeLane(1)
+          break
+        case 'ArrowUp':
+        case ' ':
+        case 'Spacebar':
+          e.preventDefault()
+          this.doJump()
+          break
+        case 'ArrowDown':
+        case 's':
+        case 'S':
+          e.preventDefault()
+          this.doSlide()
+          break
+        default:
+          break
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    this.keyHandler = onKey
+
+    const el = this.renderer.domElement
+    let sx = 0
+    let sy = 0
+    let tracking = false
+    const down = (e: PointerEvent) => {
+      sx = e.clientX
+      sy = e.clientY
+      tracking = true
+      el.setPointerCapture?.(e.pointerId)
+    }
+    const up = (e: PointerEvent) => {
+      if (!tracking || this.state !== 'playing') {
+        tracking = false
+        return
+      }
+      tracking = false
+      const dx = e.clientX - sx
+      const dy = e.clientY - sy
+      const threshold = 26
+      if (Math.abs(dx) > Math.abs(dy)) {
+        if (Math.abs(dx) > threshold) this.changeLane(dx > 0 ? 1 : -1)
+      } else if (Math.abs(dy) > threshold) {
+        if (dy < 0) this.doJump()
+        else this.doSlide()
+      }
+    }
+    const cancel = () => {
+      tracking = false
+    }
+    el.addEventListener('pointerdown', down)
+    el.addEventListener('pointerup', up)
+    el.addEventListener('pointercancel', cancel)
+
+    this.pointerHandlers = { el, down, up, cancel }
+
+    this.resizeObserver = new ResizeObserver(() => this.onResize())
+    this.resizeObserver.observe(this.container)
+    this.onResize()
   }
 
-  group.userData.type = 'citySegment'
-  return { group }
+  private keyHandler: ((e: KeyboardEvent) => void) | null = null
+  private pointerHandlers: {
+    el: HTMLCanvasElement
+    down: (e: PointerEvent) => void
+    up: (e: PointerEvent) => void
+    cancel: () => void
+  } | null = null
+
+  private onResize() {
+    const w = Math.max(1, this.container.clientWidth)
+    const h = Math.max(1, this.container.clientHeight)
+    this.camera.aspect = w / h
+    this.camera.updateProjectionMatrix()
+    this.renderer.setSize(w, h)
+  }
+
+  // ---------------------------------------------------------------- 操作
+  private changeLane(dir: number) {
+    const next = clamp(this.lane + dir, 0, 2)
+    if (next !== this.lane) {
+      this.lane = next
+      gameAudio.play('click')
+    }
+  }
+
+  private doJump() {
+    if (this.onGround || this.coyote > 0) {
+      this.vy = C.jumpVelocity
+      this.onGround = false
+      this.coyote = 0
+      this.jumpBuffer = 0
+      this.sliding = false
+      this.slideTimer = 0
+      gameAudio.play('jump')
+    } else {
+      this.jumpBuffer = 0.14
+    }
+  }
+
+  private doSlide() {
+    if (!this.onGround) {
+      // 空中下滑：加速坠落，落地后保持滑铲
+      this.vy = Math.min(this.vy, -16)
+      this.jumpBuffer = 0
+    }
+    this.sliding = true
+    this.slideTimer = 0.62
+  }
+
+  // ---------------------------------------------------------------- 主循环
+  private loop = () => {
+    if (this.disposed) return
+    this.raf = requestAnimationFrame(this.loop)
+    const dt = Math.min(this.clock.getDelta(), 0.04)
+
+    if (this.state === 'playing') {
+      this.update(dt)
+    } else if (this.state === 'dying') {
+      this.updateDeath(dt)
+    } else if (this.state === 'ready') {
+      this.updateIdle(dt)
+    }
+    this.renderer.render(this.scene, this.camera)
+  }
+
+  private updateIdle(dt: number) {
+    this.player.root.position.set(0, 0, 0)
+    this.player.root.rotation.set(0, 0, 0)
+    this.player.root.scale.set(1, 1, 1)
+
+    if (this.mixer) {
+      // 外部模型：播放待机动画
+      this.setHeroAction('Idle')
+      this.player.body.position.y = 0
+      this.mixer.update(dt)
+    } else {
+      // 待机时原地小跑，让画面不呆板
+      this.legPhase += dt * 7
+      const s = Math.sin(this.legPhase)
+      this.player.legL.rotation.x = s * 0.35
+      this.player.legR.rotation.x = -s * 0.35
+      this.player.armL.rotation.x = -s * 0.3
+      this.player.armR.rotation.x = s * 0.3
+    }
+
+    this.camX = damp(this.camX, 0, 4, dt)
+    this.camY = damp(this.camY, 4.3, 4, dt)
+    this.camera.position.set(this.camX, this.camY, 7.6)
+    this.camera.fov = damp(this.camera.fov, 62, 4, dt)
+    this.camera.updateProjectionMatrix()
+    this.camera.lookAt(0, 1.2, -9)
+    this.streakMat.opacity = damp(this.streakMat.opacity, 0, 6, dt)
+    for (const s of this.streaks) s.visible = false
+    this.particles.update(dt, 0)
+  }
+
+  private update(dt: number) {
+    const data = this.data
+
+    data.statTimer += dt
+    // 计时
+    for (const key of ['shield', 'magnet', 'doubleScore', 'speed'] as const) {
+      if (data.powerups[key] > 0) data.powerups[key] = Math.max(0, data.powerups[key] - dt)
+    }
+    if (data.comboTimer > 0) {
+      data.comboTimer -= dt
+      if (data.comboTimer <= 0) {
+        data.comboTimer = 0
+        data.combo = 0
+      }
+    }
+
+    // 速度随距离提升（速度道具额外加成）
+    data.speed = Math.min(C.startSpeed + data.distance * C.speedPerMeter, C.maxSpeed)
+    const moveSpeed = data.speed * (data.powerups.speed > 0 ? C.boostMultiplier : 1)
+    const move = moveSpeed * dt
+    const mult = data.powerups.doubleScore > 0 ? 2 : 1
+
+    data.distance += move
+    data.score += move * mult
+
+    // 先推进世界，再用最新位置处理玩家支撑与碰撞
+    this.lastMove = move
+    this.moveWorld(move, dt)
+    this.updatePlayer(dt)
+    this.checkCollisions(move, mult, dt)
+    this.updateFx(dt, move)
+    this.updateCamera(dt)
+
+    if (data.statTimer >= 0.1) {
+      data.statTimer = 0
+      this.emitStats()
+    }
+  }
+
+  private updatePlayer(dt: number) {
+    // 横向移动
+    const targetX = LANE_X[this.lane]
+    this.px = damp(this.px, targetX, C.laneLambda, dt)
+    this.lean = damp(this.lean, clamp((targetX - this.px) * 0.55, -0.32, 0.32), 10, dt)
+
+    // 跳跃缓冲 / 土狼时间
+    if (this.jumpBuffer > 0) this.jumpBuffer = Math.max(0, this.jumpBuffer - dt)
+    if (this.onGround) this.coyote = 0.1
+    else this.coyote = Math.max(0, this.coyote - dt)
+
+    const support = this.getSupportY()
+
+    if (this.onGround) {
+      if (support > this.py - 0.06 && support < this.py + 0.06) {
+        this.py = support
+      } else {
+        // 脚下支撑消失（跑出车顶 / 车尾），开始下落
+        this.onGround = false
+        this.vy = Math.min(this.vy, 0)
+      }
+    }
+
+    if (!this.onGround) {
+      const prevY = this.py
+      this.vy -= C.gravity * dt
+      this.py += this.vy * dt
+      const sup = this.getSupportY()
+      if (this.vy <= 0 && prevY >= sup - 0.02 && this.py <= sup) {
+        this.py = sup
+        this.vy = 0
+        this.onGround = true
+        if (this.jumpBuffer > 0) {
+          this.jumpBuffer = 0
+          this.vy = C.jumpVelocity
+          this.onGround = false
+        }
+      }
+      if (this.py <= 0) {
+        this.py = 0
+        this.vy = 0
+        this.onGround = true
+      }
+    }
+
+    // 滑铲计时
+    if (this.sliding) {
+      this.slideTimer -= dt
+      if (this.slideTimer <= 0) this.sliding = false
+    }
+
+    // 视觉
+    const root = this.player.root
+    root.position.set(this.px, this.py, 0)
+    root.rotation.z = -this.lean
+    root.rotation.x = damp(root.rotation.x, this.sliding ? -0.22 : 0, 12, dt)
+    root.scale.y = damp(root.scale.y, this.sliding ? 0.55 : 1, 16, dt)
+
+    this.legPhase += dt * (this.onGround ? Math.max(8, this.data.speed * 0.95) : 10)
+    if (this.mixer) {
+      // 使用外部模型的骨骼动画
+      this.setHeroAction(!this.onGround ? 'Jump' : 'Running')
+      if (this.heroActionName === 'Running' && this.heroAction) {
+        this.heroAction.setEffectiveTimeScale(0.85 + this.data.speed / 42)
+      }
+      this.mixer.update(dt)
+      this.player.body.position.y =
+        this.onGround && !this.sliding ? Math.abs(Math.sin(this.legPhase * 2)) * 0.03 : 0
+    } else if (this.sliding) {
+      this.player.legL.rotation.x = -1.15
+      this.player.legR.rotation.x = -0.9
+      this.player.armL.rotation.x = 1.1
+      this.player.armR.rotation.x = 1.3
+      this.player.body.position.y = 0
+    } else if (!this.onGround) {
+      this.player.legL.rotation.x = -0.55
+      this.player.legR.rotation.x = 0.7
+      this.player.armL.rotation.x = -1.5
+      this.player.armR.rotation.x = -1.5
+      this.player.body.position.y = 0
+    } else {
+      const s = Math.sin(this.legPhase)
+      this.player.legL.rotation.x = s * 0.95
+      this.player.legR.rotation.x = -s * 0.95
+      this.player.armL.rotation.x = -s * 0.75
+      this.player.armR.rotation.x = s * 0.75
+      this.player.body.position.y = Math.abs(Math.sin(this.legPhase * 2)) * 0.045
+    }
+
+    // 护盾视觉效果
+    const shieldObj = this.player.body.getObjectByName('shield')
+    if (shieldObj) {
+      shieldObj.visible = this.data.powerups.shield > 0
+      if (shieldObj.visible) {
+        shieldObj.rotation.y += dt * 1.8
+        shieldObj.rotation.x += dt * 0.7
+      }
+    }
+  }
+
+  /** 玩家脚下的支撑高度（地面 0 / 车顶 2.2） */
+  private getSupportY(): number {
+    let best = 0
+    const swept = this.lastMove
+    for (const obs of this.obstacles) {
+      const meta = obs.userData.meta as ObstacleMeta
+      if (meta.roofY == null) continue
+      if (!this.sweptZOverlap(obs.position.z, meta.hd, swept)) continue
+      if (Math.abs(obs.position.x - this.px) > meta.hw + C.playerHalfW * 0.55) continue
+      if (meta.roofY > best) best = meta.roofY
+    }
+    return best
+  }
+
+  private lastMove = 0
+
+  private sweptZOverlap(z: number, hd: number, move: number) {
+    const prev = z - move
+    return z + hd > -C.playerHalfD && prev - hd < C.playerHalfD
+  }
+
+  private moveWorld(move: number, dt: number) {
+    this.lastMove = move
+
+    for (const o of this.obstacles) o.position.z += move
+    for (const o of this.coins) o.position.z += move
+    for (const o of this.powerups) o.position.z += move
+
+    // 摆动障碍
+    for (const o of this.obstacles) {
+      const meta = o.userData.meta as ObstacleMeta
+      if (meta.kind === 'sweeper' && meta.baseX != null) {
+        meta.movePhase = (meta.movePhase ?? 0) + dt * (meta.moveSpeed ?? 1.6)
+        o.position.x = meta.baseX + Math.sin(meta.movePhase) * (meta.moveRange ?? 1.2)
+      }
+      if (meta.kind === 'barrel') {
+        o.children[0].rotation.x += dt * this.data.speed * 1.6
+      }
+    }
+
+    // 轨道循环
+    for (const seg of this.tracks) {
+      seg.position.z += move
+      if (seg.position.z > TRACK_LEN + 6) seg.position.z -= TRACK_LEN * TRACK_COUNT
+    }
+    // 城市循环
+    for (const seg of this.citySegs) {
+      seg.position.z += move
+      if (seg.position.z > TRACK_LEN + 6) seg.position.z -= TRACK_LEN * CITY_COUNT
+    }
+
+    // 前方持续生成
+    this.frontierZ += move
+    let guard = 0
+    while (this.frontierZ > -C.spawnAhead && guard++ < 4) {
+      const res = this.spawnPattern(this.frontierZ)
+      this.frontierZ -= res.len + this.safeGap()
+    }
+
+    // 回收
+    for (let i = this.obstacles.length - 1; i >= 0; i--) {
+      const o = this.obstacles[i]
+      const meta = o.userData.meta as ObstacleMeta
+      if (o.position.z - meta.hd > 14) {
+        this.scene.remove(o)
+        this.obstacles.splice(i, 1)
+      }
+    }
+    for (let i = this.coins.length - 1; i >= 0; i--) {
+      if (this.coins[i].position.z > 14) {
+        this.scene.remove(this.coins[i])
+        this.coins.splice(i, 1)
+      }
+    }
+    for (let i = this.powerups.length - 1; i >= 0; i--) {
+      if (this.powerups[i].position.z > 14) {
+        this.scene.remove(this.powerups[i])
+        this.powerups.splice(i, 1)
+      }
+    }
+  }
+
+  private safeGap() {
+    return 13 + this.data.speed * 0.9
+  }
+
+  // ---------------------------------------------------------------- 碰撞
+  private checkCollisions(move: number, mult: number, dt: number) {
+    const pTop = this.py + (this.sliding ? C.slideHeight : C.standHeight)
+
+    for (let i = this.obstacles.length - 1; i >= 0; i--) {
+      const obs = this.obstacles[i]
+      const meta = obs.userData.meta as ObstacleMeta
+      if (!this.sweptZOverlap(obs.position.z, meta.hd, move)) continue
+      if (Math.abs(obs.position.x - this.px) > meta.hw + C.playerHalfW) continue
+
+      // 车顶：从上方落下时站上车顶，而不是撞击
+      if (meta.roofY != null) {
+        if (this.py >= meta.roofY - 0.08 && this.py <= meta.roofY + 0.65 && this.vy <= 0.1) {
+          continue
+        }
+      }
+
+      if (pTop <= meta.yMin || this.py >= meta.yMax) continue
+
+      // 命中
+      if (this.data.powerups.shield > 0) {
+        this.data.powerups.shield = 0
+        this.particles.burst(obs.position.x, Math.max(0.8, this.py + 0.9), 0, 0x38bdf8, 26, 4)
+        this.scene.remove(obs)
+        this.obstacles.splice(i, 1)
+        gameAudio.play('shield')
+        this.shake = Math.max(this.shake, 0.55)
+        continue
+      }
+
+      this.crash(obs.position.x, Math.max(0.6, this.py + 0.8))
+      return
+    }
+
+    // 金币
+    for (let i = this.coins.length - 1; i >= 0; i--) {
+      const coin = this.coins[i]
+
+      if (this.data.powerups.magnet > 0) {
+        const dx = this.px - coin.position.x
+        const dy = this.py + 0.9 - coin.position.y
+        const dz = -coin.position.z
+        const dist = Math.hypot(dx, dy, dz)
+        if (dist < C.magnetRange && dist > 0.05) {
+          const pull = Math.min(0.4, 9 * dt)
+          coin.position.x += dx * pull
+          coin.position.y += dy * pull
+          coin.position.z += dz * pull
+        }
+      }
+
+      if (!this.sweptZOverlap(coin.position.z, 0.5, move)) continue
+      if (Math.abs(coin.position.x - this.px) > 0.72) continue
+      const centerY = this.py + (this.sliding ? 0.45 : 0.9)
+      if (Math.abs(coin.position.y - centerY) > 1.05) continue
+
+      this.scene.remove(coin)
+      this.coins.splice(i, 1)
+      this.data.coins++
+      this.data.score += C.coinValue * mult
+      this.data.combo++
+      this.data.comboTimer = 1.1
+      this.particles.burst(coin.position.x, coin.position.y, coin.position.z, 0xffd54a, 7, 2.4)
+      gameAudio.play('coin')
+    }
+
+    // 道具
+    for (let i = this.powerups.length - 1; i >= 0; i--) {
+      const pw = this.powerups[i]
+      if (!this.sweptZOverlap(pw.position.z, 0.7, move)) continue
+      if (Math.abs(pw.position.x - this.px) > 0.85) continue
+      const centerY = this.py + (this.sliding ? 0.5 : 0.95)
+      if (Math.abs(pw.position.y - centerY) > 1.15) continue
+
+      const type = pw.userData.powerupType as PowerupType
+      if (type === 'shield') {
+        this.data.powerups.shield = 9
+        gameAudio.play('shield')
+      } else if (type === 'magnet') {
+        this.data.powerups.magnet = 8
+        gameAudio.play('magnet')
+      } else if (type === 'double') {
+        this.data.powerups.doubleScore = 9
+        gameAudio.play('double')
+      } else {
+        this.data.powerups.speed = 5
+        gameAudio.play('magnet')
+      }
+      this.cb.onPowerup(type)
+      this.particles.burst(pw.position.x, pw.position.y, pw.position.z, 0x9ae6ff, 14, 3)
+      this.scene.remove(pw)
+      this.powerups.splice(i, 1)
+    }
+  }
+
+  private crash(x: number, y: number) {
+    if (this.state !== 'playing') return
+    this.state = 'dying'
+    this.deathT = 0
+    this.shake = 1
+    this.particles.burst(x, y, 0.2, 0xff6b6b, 30, 4.5)
+    this.cb.onState('dying')
+    gameAudio.stopBGM()
+    gameAudio.play('hit')
+    this.emitStats()
+  }
+
+  private updateDeath(dt: number) {
+    this.deathT += dt
+    if (this.mixer) {
+      // 外部模型：播放死亡动画（只播一次并停在末帧）
+      this.setHeroAction('Death', true)
+      if (this.heroAction) {
+        this.heroAction.setLoop(THREE.LoopOnce, 1)
+        this.heroAction.clampWhenFinished = true
+      }
+      this.mixer.update(dt)
+    } else {
+      const root = this.player.root
+      root.rotation.x += dt * 7
+      root.rotation.z += dt * 2.5
+      root.position.y += dt * 1.6
+      root.scale.multiplyScalar(1 - Math.min(0.5, dt * 1.4))
+    }
+
+    this.shake = Math.max(0, this.shake - dt * 2)
+    this.camera.position.set(
+      this.camX + (Math.random() - 0.5) * this.shake * 0.5,
+      this.camY + (Math.random() - 0.5) * this.shake * 0.35,
+      7.6
+    )
+    this.particles.update(dt, 0)
+
+    if (this.deathT > 0.9) {
+      this.state = 'gameover'
+      gameAudio.play('gameover')
+      this.cb.onState('gameover')
+      this.emitStats()
+    }
+  }
+
+  // ---------------------------------------------------------------- 特效 / 相机
+  private updateFx(dt: number, move: number) {
+    // 速度线
+    const fast = this.data.powerups.speed > 0 || this.data.speed > 31
+    this.streakMat.opacity = damp(this.streakMat.opacity, fast ? 0.55 : 0, 5, dt)
+    if (this.streakMat.opacity > 0.01) {
+      for (const s of this.streaks) {
+        s.visible = true
+        s.position.z += move * 2.1 + dt * 24
+        if (s.position.z > 10) {
+          s.position.z = rand(-90, -60)
+          s.position.x = rand(-9, 9)
+          s.position.y = rand(1.2, 7)
+        }
+      }
+    } else {
+      for (const s of this.streaks) s.visible = false
+    }
+
+    // 金币旋转 / 道具漂浮
+    for (const c of this.coins) c.rotation.y += dt * 4.5
+    for (const p of this.powerups) {
+      p.rotation.y += dt * 2.2
+      p.position.y = (p.userData.baseY as number) + Math.sin(performance.now() * 0.003 + (p.userData.phase as number)) * 0.12
+    }
+
+    this.particles.update(dt, move)
+  }
+
+  private updateCamera(dt: number) {
+    const camTargetX = this.px * 0.34
+    const camTargetY = 4.35 + Math.min(this.py, C.trainRoof) * 0.08
+    this.camX = damp(this.camX, camTargetX, 7, dt)
+    this.camY = damp(this.camY, camTargetY, 7, dt)
+
+    const shake = this.shake
+    this.shake = Math.max(0, this.shake - dt * 2.2)
+    this.camera.position.set(
+      this.camX + (Math.random() - 0.5) * shake * 0.35,
+      this.camY + (Math.random() - 0.5) * shake * 0.25,
+      7.6
+    )
+    this.camera.lookAt(this.px * 0.26, 1.28 + this.py * 0.22, -9)
+
+    const ratio = clamp((this.data.speed - C.startSpeed) / (C.maxSpeed - C.startSpeed), 0, 1)
+    this.camera.fov = damp(this.camera.fov, 62 + ratio * 10, 4, dt)
+    this.camera.updateProjectionMatrix()
+  }
+
+  // ---------------------------------------------------------------- 生成
+  private addObstacle(kind: ObstacleKind, lane: number, zStart: number, length = 0): THREE.Group {
+    let templateKey = kind as string
+    let hw = 1.0
+    let hd = 0.3
+    let yMin = 0
+    let yMax = 1.0
+
+    if (kind === 'train') {
+      templateKey = `train${length}`
+      hw = 1.13
+      hd = length / 2
+      yMax = C.trainRoof
+    } else if (kind === 'high') {
+      hw = 1.06
+      hd = 0.36
+      yMin = 1.36
+      yMax = 3.18
+    } else if (kind === 'barrel') {
+      hw = 0.62
+      hd = 0.58
+      yMax = 1.12
+    } else if (kind === 'sweeper') {
+      hw = 0.7
+      hd = 0.3
+      yMax = 1.62
+    } else if (kind === 'wide') {
+      hw = 2.3
+      hd = 0.32
+    }
+
+    const tpl = this.templates.get(templateKey)
+    if (!tpl) return new THREE.Group()
+    const obs = tpl.clone(true)
+    const zCenter = kind === 'train' ? zStart - length / 2 : zStart
+    obs.position.set(LANE_X[lane], 0, zCenter)
+    obs.userData.meta = {
+      kind,
+      hw,
+      hd,
+      yMin,
+      yMax,
+      roofY: kind === 'train' ? C.trainRoof : undefined,
+      baseX: LANE_X[lane],
+      movePhase: 0,
+      moveRange: kind === 'sweeper' ? 0.95 : 0,
+      moveSpeed: kind === 'sweeper' ? rand(1.1, 1.7) : 0,
+    } satisfies ObstacleMeta
+    this.scene.add(obs)
+    this.obstacles.push(obs)
+    return obs
+  }
+
+  private addWideBarrier(startLane: number, z: number) {
+    const tpl = this.templates.get('wide')
+    if (!tpl) return
+    const obs = tpl.clone(true)
+    obs.position.set((LANE_X[startLane] + LANE_X[startLane + 1]) / 2, 0, z)
+    obs.userData.meta = {
+      kind: 'wide',
+      hw: 2.3,
+      hd: 0.32,
+      yMin: 0,
+      yMax: 1.0,
+    } satisfies ObstacleMeta
+    this.scene.add(obs)
+    this.obstacles.push(obs)
+  }
+
+  private spawnCoins(lane: number, zStart: number, zEnd: number, y = 0.95, spacing = 1.9) {
+    const tpl = this.templates.get('coin')
+    if (!tpl) return
+    for (let z = zStart; z > zEnd; z -= spacing) {
+      const coin = tpl.clone(true)
+      coin.position.set(LANE_X[lane], y, z)
+      this.scene.add(coin)
+      this.coins.push(coin)
+    }
+  }
+
+  private spawnCoinArc(lane: number, zStart: number, length: number, height = 2.0) {
+    const tpl = this.templates.get('coin')
+    if (!tpl) return
+    const count = Math.max(3, Math.round(length / 1.6))
+    for (let i = 0; i < count; i++) {
+      const t = i / (count - 1)
+      const coin = tpl.clone(true)
+      coin.position.set(LANE_X[lane], 0.95 + Math.sin(Math.PI * t) * height, zStart - t * length)
+      this.scene.add(coin)
+      this.coins.push(coin)
+    }
+  }
+
+  private spawnPowerup(lane: number, z: number) {
+    const types: PowerupType[] = ['shield', 'magnet', 'double', 'speed']
+    const type = pick(types)
+    const tpl = this.templates.get(`pw_${type}`)
+    if (!tpl) return
+    const pw = tpl.clone(true)
+    const baseY = 1.35
+    pw.position.set(LANE_X[lane], baseY, z)
+    pw.userData.powerupType = type
+    pw.userData.baseY = baseY
+    pw.userData.phase = rand(0, Math.PI * 2)
+    this.scene.add(pw)
+    this.powerups.push(pw)
+  }
+
+  private spawnPattern(z: number): { len: number; free: number[] } {
+    const d = clamp(this.data.distance / 1500, 0, 1)
+    const pool: Array<() => { len: number; free: number[] }> = [
+      () => this.patLow(z, d),
+      () => this.patLow(z, d),
+      () => this.patHigh(z, d),
+      () => this.patTrain(z, d),
+    ]
+    if (d > 0.12) pool.push(() => this.patBarrels(z))
+    if (d > 0.22) pool.push(() => this.patMixed(z, d))
+    if (d > 0.3) pool.push(() => this.patZigzag(z))
+    if (d > 0.36) pool.push(() => this.patDoubleTrain(z))
+    if (d > 0.45) pool.push(() => this.patTunnel(z))
+    if (d > 0.52) pool.push(() => this.patJumpRow(z))
+    if (d > 0.58) pool.push(() => this.patSweeper(z))
+
+    const res = pick(pool)()
+    this.patternCount++
+    if (res.free.length > 0 && this.patternCount % 3 === 0) {
+      this.spawnPowerup(pick(res.free), z - Math.min(res.len * 0.55, 10))
+    }
+    return res
+  }
+
+  private patLow(z: number, d: number): { len: number; free: number[] } {
+    // 高难度下偶尔出现两车道障碍，永远留一条通路
+    if (d > 0.55 && Math.random() < 0.18) {
+      const start = Math.random() < 0.5 ? 0 : 1
+      this.addWideBarrier(start, z)
+      const free = [start === 0 ? 2 : 0]
+      this.spawnCoins(free[0], z - 1, z - 9)
+      return { len: 10, free }
+    }
+    const used = shuffle([0, 1, 2]).slice(0, d > 0.3 && Math.random() < 0.5 ? 2 : 1)
+    const free = [0, 1, 2].filter((l) => !used.includes(l))
+    for (const l of used) this.addObstacle('low', l, z)
+    this.spawnCoins(free[0], z - 1, z - 9)
+    return { len: 10, free }
+  }
+
+  private patHigh(z: number, d: number): { len: number; free: number[] } {
+    const used = shuffle([0, 1, 2]).slice(0, d > 0.35 && Math.random() < 0.45 ? 2 : 1)
+    const free = [0, 1, 2].filter((l) => !used.includes(l))
+    for (const l of used) this.addObstacle('high', l, z)
+    this.spawnCoins(free[0], z - 1, z - 9)
+    return { len: 10, free }
+  }
+
+  private patTrain(z: number, d: number): { len: number; free: number[] } {
+    const lane = randInt(3)
+    const len = d > 0.5 ? pick([16, 20]) : pick([12, 16])
+    this.addObstacle('train', lane, z, len)
+    const free = [0, 1, 2].filter((l) => l !== lane)
+    // 车顶金币：鼓励跳上车顶跑酷
+    this.spawnCoins(lane, z - 1.6, z - len + 1.6, C.trainRoof + 0.85)
+    this.spawnCoins(pick(free), z - 1, z - 8)
+    return { len, free }
+  }
+
+  private patDoubleTrain(z: number): { len: number; free: number[] } {
+    const used = shuffle([0, 1, 2]).slice(0, 2)
+    const len = pick([12, 16])
+    for (const l of used) this.addObstacle('train', l, z, len)
+    const free = [0, 1, 2].filter((l) => !used.includes(l))
+    this.spawnCoins(free[0], z - 1, z - len + 1)
+    return { len, free }
+  }
+
+  private patMixed(z: number, d: number): { len: number; free: number[] } {
+    const lanes = shuffle([0, 1, 2])
+    const len = d > 0.5 ? pick([16, 20]) : 12
+    this.addObstacle('train', lanes[0], z, len)
+    this.addObstacle('low', lanes[1], z)
+    this.spawnCoins(lanes[2], z - 1, z - len + 1)
+    return { len, free: [lanes[2]] }
+  }
+
+  private patZigzag(z: number): { len: number; free: number[] } {
+    const order = shuffle([0, 1, 2])
+    const stages = [0, 1, 0]
+    for (let i = 0; i < 3; i++) {
+      this.addObstacle('low', order[stages[i]], z - i * 10)
+      this.spawnCoins(order[2], z - i * 10 - 1, z - i * 10 - 7, 0.95, 2.2)
+    }
+    return { len: 24, free: [order[2]] }
+  }
+
+  private patTunnel(z: number): { len: number; free: number[] } {
+    // 全宽高栏杆：必须滑铲
+    const tpl = this.templates.get('high')
+    if (!tpl) return { len: 8, free: [] }
+    for (const lane of [0, 1, 2]) this.addObstacle('high', lane, z, 0)
+    this.spawnCoins(1, z - 1.5, z - 7, 0.42, 1.7)
+    return { len: 9, free: [] }
+  }
+
+  private patJumpRow(z: number): { len: number; free: number[] } {
+    for (const lane of [0, 1, 2]) this.addObstacle('low', lane, z, 0)
+    this.spawnCoinArc(1, z + 1, 11, 2.1)
+    return { len: 10, free: [] }
+  }
+
+  private patBarrels(z: number): { len: number; free: number[] } {
+    const used = shuffle([0, 1, 2]).slice(0, Math.random() < 0.4 ? 2 : 1)
+    const free = [0, 1, 2].filter((l) => !used.includes(l))
+    for (const l of used) this.addObstacle('barrel', l, z)
+    this.spawnCoins(free[0], z - 1, z - 8)
+    return { len: 9, free }
+  }
+
+  private patSweeper(z: number): { len: number; free: number[] } {
+    const lane = randInt(3)
+    this.addObstacle('sweeper', lane, z, 0)
+    const free = [0, 1, 2].filter((l) => l !== lane)
+    this.spawnCoins(pick(free), z - 1, z - 10)
+    return { len: 12, free }
+  }
+
+  // ---------------------------------------------------------------- 状态
+  start() {
+    this.reset()
+    this.state = 'playing'
+    this.cb.onState('playing')
+    gameAudio.init()
+    gameAudio.resume()
+    gameAudio.startBGM()
+    this.emitStats()
+  }
+
+  reset() {
+    this.clearEntities()
+    this.state = 'ready'
+    this.cb.onState('ready')
+
+    this.lane = 1
+    this.px = 0
+    this.py = 0
+    this.vy = 0
+    this.onGround = true
+    this.sliding = false
+    this.slideTimer = 0
+    this.jumpBuffer = 0
+    this.coyote = 0
+    this.legPhase = 0
+    this.lean = 0
+    this.shake = 0
+    this.deathT = 0
+    this.lastMove = 0
+
+    this.player.root.position.set(0, 0, 0)
+    this.player.root.rotation.set(0, 0, 0)
+    this.player.root.scale.set(1, 1, 1)
+    this.player.body.position.y = 0
+
+    // 重开时让外部模型回到待机动画（死亡动作可能还停在末帧）
+    if (this.mixer) {
+      this.setHeroAction('Idle', true)
+      if (this.heroAction) this.heroAction.setLoop(THREE.LoopRepeat, Infinity)
+    }
+
+    this.camX = 0
+    this.camY = 4.3
+    this.camera.position.set(0, 4.3, 7.6)
+    this.camera.fov = 62
+    this.camera.updateProjectionMatrix()
+    this.camera.lookAt(0, 1.28, -9)
+
+    this.data = {
+      score: 0,
+      distance: 0,
+      speed: C.startSpeed,
+      coins: 0,
+      combo: 0,
+      comboTimer: 0,
+      statTimer: 0,
+      powerups: { shield: 0, magnet: 0, doubleScore: 0, speed: 0 },
+    }
+
+    this.streakMat.opacity = 0
+    for (const s of this.streaks) s.visible = false
+
+    // 重新铺设前方赛道上的关卡
+    this.frontierZ = C.initialFrontierZ
+    this.patternCount = 0
+    let guard = 0
+    while (this.frontierZ > -C.spawnAhead && guard++ < 8) {
+      const res = this.spawnPattern(this.frontierZ)
+      this.frontierZ -= res.len + this.safeGap()
+    }
+  }
+
+  resetRun() {
+    this.reset()
+  }
+
+  private clearEntities() {
+    for (const o of this.obstacles) this.scene.remove(o)
+    for (const o of this.coins) this.scene.remove(o)
+    for (const o of this.powerups) this.scene.remove(o)
+    this.obstacles = []
+    this.coins = []
+    this.powerups = []
+  }
+
+  gameOver() {
+    if (this.state === 'playing' || this.state === 'dying') {
+      this.state = 'gameover'
+      this.cb.onState('gameover')
+      this.emitStats()
+    }
+  }
+
+  private emitStats() {
+    const d = this.data
+    this.cb.onStats({
+      score: Math.floor(d.score),
+      distance: Math.floor(d.distance),
+      speed: d.speed,
+      coins: d.coins,
+      combo: d.combo,
+      powerups: { ...d.powerups },
+    })
+  }
+
+  dispose() {
+    this.disposed = true
+    cancelAnimationFrame(this.raf)
+    this.resizeObserver?.disconnect()
+    if (this.keyHandler) window.removeEventListener('keydown', this.keyHandler)
+    if (this.pointerHandlers) {
+      const { el, down, up, cancel } = this.pointerHandlers
+      el.removeEventListener('pointerdown', down)
+      el.removeEventListener('pointerup', up)
+      el.removeEventListener('pointercancel', cancel)
+    }
+    gameAudio.stopBGM()
+    this.particles.dispose()
+
+    // 释放外部模型资源
+    this.mixer?.stopAllAction()
+    this.mixer = null
+    this.heroActions = {}
+    this.heroAction = null
+    this.heroActionName = ''
+    if (this.heroModel) {
+      this.heroModel.traverse((o) => {
+        if (o instanceof THREE.Mesh) {
+          o.geometry.dispose()
+          const mat = o.material
+          if (Array.isArray(mat)) mat.forEach((m) => m.dispose())
+          else mat.dispose()
+        }
+      })
+      this.heroModel.removeFromParent()
+      this.heroModel = null
+    }
+
+    this.renderer.dispose()
+    if (this.renderer.domElement.parentElement === this.container) {
+      this.container.removeChild(this.renderer.domElement)
+    }
+    for (const g of this.sharedGeos) g.dispose()
+    for (const m of this.sharedMats) m.dispose()
+    if (this.scene.background instanceof THREE.Texture) this.scene.background.dispose()
+  }
 }
 
-// ==================== 主游戏组件 ====================
+// ==================== React 包装 ====================
+interface SubwaySurferGameProps {
+  onGameStateChange?: (state: GameState) => void
+  onStatsUpdate?: (stats: GameStats) => void
+  onPowerupPickup?: (type: PowerupType) => void
+}
+
 export default function SubwaySurferGame({
   onGameStateChange,
   onStatsUpdate,
   onPowerupPickup,
 }: SubwaySurferGameProps) {
   const containerRef = useRef<HTMLDivElement>(null)
-  const [, setGameState] = useState<GameState>('ready')
-  const gameStateRef = useRef<GameState>('ready')
+  const cbRef = useRef({ onGameStateChange, onStatsUpdate, onPowerupPickup })
+  cbRef.current = { onGameStateChange, onStatsUpdate, onPowerupPickup }
 
-  // Three.js 引用
-  const rendererRef = useRef<THREE.WebGLRenderer | null>(null)
-  const sceneRef = useRef<THREE.Scene | null>(null)
-  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
-  const playerRef = useRef<THREE.Group | null>(null)
-  const trackSegmentsRef = useRef<THREE.Group[]>([])
-  const citySegmentsRef = useRef<THREE.Group[]>([])
-  const obstaclesRef = useRef<THREE.Group[]>([])
-  const coinsRef = useRef<THREE.Group[]>([])
-  const powerupsRef = useRef<THREE.Group[]>([])
-  const rafRef = useRef<number>(0)
-  const clockRef = useRef<THREE.Clock | null>(null)
-  const composerRef = useRef<EffectComposer | null>(null)
-  const bloomPassRef = useRef<UnrealBloomPass | null>(null)
-
-  // 游戏状态
-  const playerStateRef = useRef({
-    lane: 1,
-    targetX: 0,
-    y: 0,
-    velocityY: 0,
-    isJumping: false,
-    isSliding: false,
-    slideTimer: 0,
-    legPhase: 0,
-    pendingSlide: false,
-  })
-
-  const gameDataRef = useRef({
-    score: 0,
-    distance: 0,
-    speed: CONFIG.PLAYER_START_SPEED,
-    coinCount: 0,
-    spawnTimer: 0,
-    powerupStates: { shield: 0, magnet: 0, doubleScore: 0, speed: 0 },
-    screenShakeTimer: 0,
-    comboCount: 0,
-    comboTimer: 0,
-  })
-
-  // 粒子系统
-  const particlesRef = useRef<THREE.Points | null>(null)
-  const particlePositionsRef = useRef<Float32Array>(new Float32Array(0))
-  const particleLifeRef = useRef<Float32Array>(new Float32Array(0))
-  const MAX_PARTICLES = 120
-
-  // 速度特效（运动线）
-  const speedLinesRef = useRef<THREE.Group | null>(null)
-
-  // 几何体/材质缓存
-  const geoCacheRef = useRef<{
-    barrier?: THREE.Group
-    wideBarrier?: THREE.Group
-    train?: THREE.Group
-    highBar?: THREE.Group
-    movingBarrier?: THREE.Group
-    rollingBarrel?: THREE.Group
-    coin?: THREE.Group
-    shieldPowerup?: THREE.Group
-    magnetPowerup?: THREE.Group
-    doublePowerup?: THREE.Group
-    speedPowerup?: THREE.Group
-    trackSegment?: THREE.Group
-  }>({})
-
-  // ==================== 初始化 ====================
-  const initGame = useCallback(() => {
-    if (!containerRef.current) return
-
-    const width = containerRef.current.clientWidth
-    const height = containerRef.current.clientHeight
-
-    // 场景 - 白天蓝天
-    const scene = new THREE.Scene()
-    // 渐变天空纹理
-    const skyCanvas = document.createElement('canvas')
-    skyCanvas.width = 4
-    skyCanvas.height = 256
-    const skyCtx = skyCanvas.getContext('2d')!
-    const grad = skyCtx.createLinearGradient(0, 0, 0, 256)
-    grad.addColorStop(0, '#3b82f6')   // 顶部 - 深蓝
-    grad.addColorStop(0.5, '#7dd3fc') // 中部 - 浅蓝
-    grad.addColorStop(1, '#dbeafe')   // 地平线 - 米白
-    skyCtx.fillStyle = grad
-    skyCtx.fillRect(0, 0, 4, 256)
-    const skyTexture = new THREE.CanvasTexture(skyCanvas)
-    scene.background = skyTexture
-    // 雾色与地平线匹配，远距离淡出
-    scene.fog = new THREE.Fog(0xcfe8ff, 80, 220)
-    sceneRef.current = scene
-
-    // 相机
-    const camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 300)
-    camera.position.set(0, 4.5, 8)
-    camera.lookAt(0, 1, -5)
-    cameraRef.current = camera
-
-    // 渲染器
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true })
-    renderer.setSize(width, height)
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
-    renderer.shadowMap.enabled = true
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap
-    renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.1
-    containerRef.current.appendChild(renderer.domElement)
-    rendererRef.current = renderer
-
-    // 时钟
-    clockRef.current = new THREE.Clock()
-
-    // 后处理管线
-    const composer = new EffectComposer(renderer)
-    composer.setSize(width, height)
-
-    const renderPass = new RenderPass(scene, camera)
-    composer.addPass(renderPass)
-
-    // Bloom - 发光效果（保留轻度发光）
-    const bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(width, height),
-      0.3,  // strength - 降低避免过曝
-      0.4,  // radius
-      0.7   // threshold - 只让很亮的物体发光
-    )
-    composer.addPass(bloomPass)
-    bloomPassRef.current = bloomPass
-
-    composerRef.current = composer
-
-    // 灯光 - 白天阳光氛围
-    const ambient = new THREE.AmbientLight(0xb0c4de, 0.7)
-    scene.add(ambient)
-
-    // 主太阳光 - 暖白色
-    const sunLight = new THREE.DirectionalLight(0xfff4e0, 1.2)
-    sunLight.position.set(-15, 25, 10)
-    sunLight.castShadow = true
-    sunLight.shadow.mapSize.width = 1024
-    sunLight.shadow.mapSize.height = 1024
-    sunLight.shadow.camera.near = 0.5
-    sunLight.shadow.camera.far = 80
-    sunLight.shadow.camera.left = -25
-    sunLight.shadow.camera.right = 25
-    sunLight.shadow.camera.top = 25
-    sunLight.shadow.camera.bottom = -25
-    sunLight.shadow.bias = -0.001
-    scene.add(sunLight)
-
-    // 前方补光 - 让玩家正面可见
-    const frontLight = new THREE.DirectionalLight(0xffffff, 0.4)
-    frontLight.position.set(0, 5, 15)
-    scene.add(frontLight)
-
-    // 半球光 - 天空蓝（上）+ 地面反射（下）
-    const hemiLight = new THREE.HemisphereLight(0x87ceeb, 0x6b7280, 0.6)
-    scene.add(hemiLight)
-
-    // 地面 - 浅色沥青路面（白天）
-    const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(200, 400),
-      new THREE.MeshStandardMaterial({ color: 0x4b5563, roughness: 0.95 })
-    )
-    ground.rotation.x = -Math.PI / 2
-    ground.position.y = -0.01
-    ground.receiveShadow = true
-    scene.add(ground)
-
-    // 白云 - 优化：减少云朵数量和球体数
-    const cloudMat = new THREE.MeshBasicMaterial({
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0.8,
-      fog: false,
-    })
-    const cloudGeo = new THREE.SphereGeometry(1, 6, 4)
-    for (let i = 0; i < 10; i++) {
-      const puffCount = 3 + Math.floor(Math.random() * 2)
-      const cloudGroup = new THREE.Group()
-      for (let p = 0; p < puffCount; p++) {
-        const puff = new THREE.Mesh(cloudGeo, cloudMat)
-        puff.position.set(
-          (Math.random() - 0.5) * 5,
-          (Math.random() - 0.5) * 1.2,
-          (Math.random() - 0.5) * 3
-        )
-        puff.scale.setScalar(1.2 + Math.random() * 0.6)
-        cloudGroup.add(puff)
-      }
-      cloudGroup.position.set(
-        (Math.random() - 0.5) * 160,
-        22 + Math.random() * 12,
-        -Math.random() * 150 - 30
-      )
-      cloudGroup.scale.setScalar(2.5 + Math.random() * 2)
-      scene.add(cloudGroup)
-    }
-
-    // 玩家
-    const player = createPlayer()
-    player.position.set(0, 0, 0)
-    scene.add(player)
-    playerRef.current = player
-
-    // 缓存模板
-    geoCacheRef.current = {
-      barrier: createBarrier(),
-      wideBarrier: createWideBarrier(),
-      train: createTrain(),
-      highBar: createHighBar(),
-      movingBarrier: createMovingBarrier(),
-      rollingBarrel: createRollingBarrel(),
-      coin: createCoin(),
-      shieldPowerup: createPowerup('shield'),
-      magnetPowerup: createPowerup('magnet'),
-      doublePowerup: createPowerup('double'),
-      speedPowerup: createPowerup('speed'),
-      trackSegment: createTrackSegment(),
-    }
-
-    // 粒子系统初始化
-    const particleGeo = new THREE.BufferGeometry()
-    const positions = new Float32Array(MAX_PARTICLES * 3)
-    const colors = new Float32Array(MAX_PARTICLES * 3)
-    particlePositionsRef.current = positions
-    particleLifeRef.current = new Float32Array(MAX_PARTICLES)
-    particleGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-    particleGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3))
-    const particleMat = new THREE.PointsMaterial({
-      size: 0.15,
-      vertexColors: true,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      transparent: true,
-      opacity: 0.8,
-    })
-    const particles = new THREE.Points(particleGeo, particleMat)
-    particles.frustumCulled = false
-    particles.visible = false
-    scene.add(particles)
-    particlesRef.current = particles
-
-    // 速度线系统 - 吃到加速道具后出现的线条拖尾
-    // 多条线段跟随玩家路径，自动弯曲反映跳跃/下蹲/左右移动
-    const SPEED_LINE_COUNT = 7        // 线条数量
-    const SPEED_LINE_POINTS = 30      // 每条线的点（尾部长度）
-    const speedLineGroup = new THREE.Group()
-    const slGeos: THREE.BufferGeometry[] = []
-    const slMeshes: THREE.Line[] = []
-    for (let l = 0; l < SPEED_LINE_COUNT; l++) {
-      const geo = new THREE.BufferGeometry()
-      const pos = new Float32Array(SPEED_LINE_POINTS * 3)
-      const col = new Float32Array(SPEED_LINE_POINTS * 3)
-      // 初始全部放到视野外
-      for (let p = 0; p < SPEED_LINE_POINTS; p++) {
-        pos[p * 3] = 0; pos[p * 3 + 1] = -100; pos[p * 3 + 2] = 1000
-        col[p * 3] = 0; col[p * 3 + 1] = 0; col[p * 3 + 2] = 0
-      }
-      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
-      geo.setAttribute('color', new THREE.BufferAttribute(col, 3))
-      slGeos.push(geo)
-      const mat = new THREE.LineBasicMaterial({
-        vertexColors: true,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        transparent: true,
-        opacity: 0.9,
-      })
-      const line = new THREE.Line(geo, mat)
-      line.frustumCulled = false
-      line.visible = false
-      speedLineGroup.add(line)
-      slMeshes.push(line)
-    }
-    scene.add(speedLineGroup)
-    speedLinesRef.current = speedLineGroup
-    // 存储数据引用
-    const slTrailData = {
-      history: [] as Array<{ x: number; y: number; z: number; lane: number; jumping: boolean; sliding: boolean }>,
-      geos: slGeos,
-      meshes: slMeshes,
-      count: SPEED_LINE_COUNT,
-      points: SPEED_LINE_POINTS,
-    }
-    ;(speedLineGroup as any).userData = slTrailData
-
-    // 跑道段 - 从玩家脚下开始铺展，确保玩家周围始终有道路
-    for (let i = 0; i < CONFIG.VISIBLE_SEGMENTS; i++) {
-      const seg = createTrackSegment()
-      seg.position.z = -i * CONFIG.TRACK_SEGMENT_LENGTH + 5
-      scene.add(seg)
-      trackSegmentsRef.current.push(seg)
-    }
-
-    // 城市环境段 - 第0段包裹玩家出生点
-    const CITY_SEGMENTS = 8
-    for (let i = 0; i < CITY_SEGMENTS; i++) {
-      const { group } = createCitySegment()
-      group.position.z = -i * CONFIG.TRACK_SEGMENT_LENGTH
-      scene.add(group)
-      citySegmentsRef.current.push(group)
-    }
-
-    // 事件监听 - 窗口大小变化
-    const handleResize = () => {
-      if (!containerRef.current) return
-      const w = containerRef.current.clientWidth
-      const h = containerRef.current.clientHeight
-      camera.aspect = w / h
-      camera.updateProjectionMatrix()
-      renderer.setSize(w, h)
-      const composer = composerRef.current
-      if (composer) composer.setSize(w, h)
-    }
-    window.addEventListener('resize', handleResize)
-
-    // 触摸事件
-    let touchStartX = 0
-    let touchStartY = 0
-    const handleTouchStart = (e: TouchEvent) => {
-      if (gameStateRef.current !== 'playing') return
-      touchStartX = e.touches[0].clientX
-      touchStartY = e.touches[0].clientY
-    }
-    const handleTouchEnd = (e: TouchEvent) => {
-      if (gameStateRef.current !== 'playing') return
-      const touch = e.changedTouches[0]
-      const dx = touch.clientX - touchStartX
-      const dy = touch.clientY - touchStartY
-      const threshold = 30
-
-      if (Math.abs(dx) > Math.abs(dy)) {
-        if (Math.abs(dx) > threshold) {
-          if (dx > 0) moveLane(1)
-          else moveLane(-1)
-        }
-      } else {
-        if (Math.abs(dy) > threshold) {
-          if (dy < 0) jump()
-          else slide()
-        }
-      }
-    }
-
-    renderer.domElement.addEventListener('touchstart', handleTouchStart, { passive: true })
-    renderer.domElement.addEventListener('touchend', handleTouchEnd, { passive: true })
-
-    // 开始动画循环
-    clockRef.current.start()
-    animate()
-
-    // 清理函数保存
-    cleanupRef.current = () => {
-      window.removeEventListener('resize', handleResize)
-      renderer.domElement.removeEventListener('touchstart', handleTouchStart)
-      renderer.domElement.removeEventListener('touchend', handleTouchEnd)
-      cancelAnimationFrame(rafRef.current)
-
-      // 卸载时停止 BGM，避免离开页面后音乐继续播放
-      gameAudio.stopBGM()
-      
-      // 清理后处理
-      const composer = composerRef.current
-      if (composer) {
-        composer.passes.forEach((pass: any) => {
-          if (pass.dispose) pass.dispose()
-        })
-      }
-      
-      renderer.dispose()
-      if (containerRef.current && renderer.domElement.parentNode === containerRef.current) {
-        containerRef.current.removeChild(renderer.domElement)
-      }
-      scene.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          obj.geometry.dispose()
-          if (Array.isArray(obj.material)) obj.material.forEach(m => m.dispose())
-          else obj.material.dispose()
-        }
-      })
-    }
-  }, [])
-
-  const cleanupRef = useRef<(() => void) | null>(null)
-
-  // ==================== 键盘控制 ====================
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (gameStateRef.current !== 'playing') return
-
-      switch (e.key) {
-        case 'ArrowLeft':
-        case 'a':
-        case 'A':
-          e.preventDefault()
-          moveLane(-1)
-          break
-        case 'ArrowRight':
-        case 'd':
-        case 'D':
-          e.preventDefault()
-          moveLane(1)
-          break
-        case 'ArrowUp':
-        case ' ':
-        case 'Spacebar':
-          e.preventDefault()
-          jump()
-          break
-        case 'ArrowDown':
-        case 's':
-        case 'S':
-          e.preventDefault()
-          slide()
-          break
-      }
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [])
-
-  const moveLane = (dir: number) => {
-    const state = playerStateRef.current
-    const newLane = Math.max(0, Math.min(2, state.lane + dir))
-    if (newLane !== state.lane) {
-      state.lane = newLane
-      state.targetX = CONFIG.LANE_POSITIONS[newLane]
-    }
-  }
-
-  const jump = () => {
-    const state = playerStateRef.current
-    // 跳跃允许在地面或滑铲时触发（取消滑铲起跳）
-    if (!state.isJumping) {
-      state.isJumping = true
-      state.isSliding = false
-      state.slideTimer = 0
-      state.velocityY = CONFIG.JUMP_VELOCITY
-      if (playerRef.current) {
-        playerRef.current.scale.y = 1
-      }
-      gameAudio.play('jump')
-    }
-  }
-
-  const slide = () => {
-    const state = playerStateRef.current
-    if (state.isSliding) return
-
-    if (state.isJumping) {
-      // 空中按下蹲伏：快速下落，落地后立即触发滑铲
-      state.velocityY = -CONFIG.JUMP_VELOCITY * 1.8 // 强力下坠
-      state.pendingSlide = true
-      return
-    }
-
-    // 地面正常滑铲
-    state.isSliding = true
-    state.slideTimer = CONFIG.SLIDE_DURATION
-    if (playerRef.current) {
-      playerRef.current.scale.y = 0.5
-      playerRef.current.position.y = 0
-    }
-    gameAudio.play('click')
-  }
-
-  // ==================== 生成/回收实体 ====================
-  const spawnObstacle = useCallback((zPos: number) => {
-    const scene = sceneRef.current
-    if (!scene) return
-
-    const speed = gameDataRef.current.speed
-
-    // 难度递进：根据当前速度决定可用障碍物池
-    const availableTypes: string[] = []
-    // 基础障碍物始终可用
-    availableTypes.push('barrier', 'highBar')
-    // 速度 > 20 解锁列车
-    if (speed > 22) availableTypes.push('train')
-    // 速度 > 25 解锁双跑道障碍物
-    if (speed > 28) availableTypes.push('wideBarrier')
-    // 速度 > 32 解锁滚桶
-    if (speed > 35) availableTypes.push('rollingBarrel')
-    // 速度 > 38 解锁移动障碍物
-    if (speed > 40) availableTypes.push('movingBarrier')
-
-    // 高速时减少护栏比例，增加高级障碍物
-    let type: string
-    if (speed > 40) {
-      // 高速：高难度障碍物占主导
-      type = availableTypes[1 + Math.floor(Math.random() * (availableTypes.length - 1))]
-    } else if (speed > 30) {
-      type = availableTypes[Math.floor(Math.random() * availableTypes.length)]
-    } else {
-      // 低速：基础障碍物为主
-      type = Math.random() < 0.7 ? 'barrier' : (availableTypes.includes('highBar') ? 'highBar' : 'barrier')
-    }
-
-    // 高速时有概率同时生成两个障碍物
-    if (speed > 42 && Math.random() < 0.25) {
-      // 额外生成一个不同车道的障碍物
-      const extraTypes = availableTypes.filter((t) => t !== type)
-      const extraType = extraTypes[Math.floor(Math.random() * extraTypes.length)]
-      const extraLane = Math.floor(Math.random() * 3)
-      let extraTpl: THREE.Group | undefined
-      if (extraType === 'barrier') extraTpl = geoCacheRef.current.barrier
-      else if (extraType === 'train') extraTpl = geoCacheRef.current.train
-      else if (extraType === 'highBar') extraTpl = geoCacheRef.current.highBar
-      else if (extraType === 'rollingBarrel') extraTpl = geoCacheRef.current.rollingBarrel
-      if (extraTpl) {
-        const extra = extraTpl.clone(true)
-        extra.position.set(CONFIG.LANE_POSITIONS[extraLane], 0, zPos - 8)
-        extra.userData.lane = extraLane
-        extra.userData.type = extraType
-        scene.add(extra)
-        obstaclesRef.current.push(extra)
-      }
-    }
-
-    if (type === 'wideBarrier') {
-      const laneGroup = Math.floor(Math.random() * 2)
-      const centerLane = laneGroup === 0 ? 0 : 1
-      const template = geoCacheRef.current.wideBarrier
-      if (!template) return
-      const obstacle = template.clone(true)
-      obstacle.position.set(
-        (CONFIG.LANE_POSITIONS[centerLane] + CONFIG.LANE_POSITIONS[centerLane + 1]) / 2,
-        0,
-        zPos
-      )
-      obstacle.userData.type = 'wideBarrier'
-      obstacle.userData.lanes = [centerLane, centerLane + 1]
-      scene.add(obstacle)
-      obstaclesRef.current.push(obstacle)
-      return
-    }
-
-    if (type === 'movingBarrier') {
-      const template = geoCacheRef.current.movingBarrier
-      if (!template) return
-      const obstacle = template.clone(true)
-      const lane = 1 // 始终在中间车道
-      obstacle.position.set(CONFIG.LANE_POSITIONS[lane], 0, zPos)
-      obstacle.userData.type = 'movingBarrier'
-      obstacle.userData.lane = lane
-      obstacle.userData.movePhase = 0
-      obstacle.userData.moveSpeed = 1.5 + Math.random() * 1.5
-      obstacle.userData.moveRange = 1.2 + Math.random() * 0.6
-      scene.add(obstacle)
-      obstaclesRef.current.push(obstacle)
-      return
-    }
-
-    const lane = Math.floor(Math.random() * 3)
-    let template: THREE.Group | undefined
-    if (type === 'barrier') template = geoCacheRef.current.barrier
-    else if (type === 'train') template = geoCacheRef.current.train
-    else if (type === 'highBar') template = geoCacheRef.current.highBar
-    else if (type === 'rollingBarrel') template = geoCacheRef.current.rollingBarrel
-    else template = geoCacheRef.current.barrier
-
-    if (!template) return
-    const obstacle = template.clone(true)
-    obstacle.position.set(CONFIG.LANE_POSITIONS[lane], 0, zPos)
-    obstacle.userData.lane = lane
-    obstacle.userData.type = type
-    scene.add(obstacle)
-    obstaclesRef.current.push(obstacle)
-  }, [])
-
-  const spawnCoins = useCallback((zPos: number) => {
-    const scene = sceneRef.current
-    if (!scene) return
-
-    const lane = Math.floor(Math.random() * 3)
-    const count = Math.floor(Math.random() * 3) + 1
-
-    for (let i = 0; i < count; i++) {
-      const coin = geoCacheRef.current.coin!.clone(true)
-      coin.position.set(
-        CONFIG.LANE_POSITIONS[lane],
-        1.2 + Math.sin(i * 0.5) * 0.2,
-        zPos - i * 1.2
-      )
-      scene.add(coin)
-      coinsRef.current.push(coin)
-    }
-  }, [])
-
-  const spawnPowerup = useCallback((zPos: number) => {
-    const scene = sceneRef.current
-    if (!scene) return
-
-    const lane = Math.floor(Math.random() * 3)
-    const types = ['shield', 'magnet', 'double', 'speed'] as const
-    const type = types[Math.floor(Math.random() * types.length)]
-
-    let template: THREE.Group | undefined
-    if (type === 'shield') template = geoCacheRef.current.shieldPowerup
-    else if (type === 'magnet') template = geoCacheRef.current.magnetPowerup
-    else if (type === 'double') template = geoCacheRef.current.doublePowerup
-    else template = geoCacheRef.current.speedPowerup
-
-    if (!template) return
-
-    const powerup = template.clone(true)
-    powerup.position.set(CONFIG.LANE_POSITIONS[lane], 1.5, zPos)
-    powerup.userData.type = 'powerup'
-    powerup.userData.powerupType = type
-    scene.add(powerup)
-    powerupsRef.current.push(powerup)
-  }, [])
-
-  // ==================== 碰撞检测 ====================
-  const checkCollision = useCallback((obstacle: THREE.Group): boolean => {
-    const state = playerStateRef.current
-    const data = gameDataRef.current
-
-    // 护盾激活时忽略碰撞
-    if (data.powerupStates.shield > 0) return false
-
-    const type = obstacle.userData.type
-
-    // 宽障碍物 - 双跑道
-    if (type === 'wideBarrier') {
-      const lanes = obstacle.userData.lanes as number[]
-      if (!lanes.includes(state.lane)) return false
-      if (state.y > 1.0) return false
-      return true
-    }
-
-    // 移动障碍物 - 检查当前实际X位置所在车道
-    if (type === 'movingBarrier') {
-      const obsX = obstacle.position.x
-      const playerLaneX = CONFIG.LANE_POSITIONS[state.lane]
-      // 移动障碍物在车道间游走，检查X距离
-      if (Math.abs(obsX - playerLaneX) > 1.0) return false
-      if (state.y > 1.0) return false
-      return true
-    }
-
-    // 滚桶 - 滚动中，跳越通过
-    if (type === 'rollingBarrel') {
-      if (obstacle.userData.lane !== state.lane) return false
-      if (state.y > 0.6) return false
-      return true
-    }
-
-    // 单跑道障碍物
-    if (obstacle.userData.lane !== state.lane) return false
-
-    if (type === 'barrier') {
-      if (state.y > 0.5) return false
-    } else if (type === 'train') {
-      if (state.y > 1.2) return false
-    } else if (type === 'highBar') {
-      if (state.isSliding) return false
-    }
-
-    return true
-  }, [])
-
-  // ==================== 动画主循环 ====================
-  const spawnParticles = useCallback((x: number, y: number, z: number, color: number, count: number) => {
-    const positions = particlePositionsRef.current
-    const life = particleLifeRef.current
-    if (positions.length === 0) return
-    
-    for (let i = 0; i < MAX_PARTICLES; i++) {
-      if (life[i] <= 0) {
-        // 找到空闲粒子槽位
-        for (let n = 0; n < count && i + n < MAX_PARTICLES; n++) {
-          const idx = (i + n) * 3
-          positions[idx] = x + (Math.random() - 0.5) * 0.3
-          positions[idx + 1] = y + (Math.random() - 0.5) * 0.3
-          positions[idx + 2] = z + (Math.random() - 0.5) * 0.3
-          life[i + n] = 0.4 + Math.random() * 0.3
-        }
-        // 更新颜色buffer
-        const r = ((color >> 16) & 0xff) / 255
-        const g = ((color >> 8) & 0xff) / 255
-        const b = (color & 0xff) / 255
-        for (let n = 0; n < count && i + n < MAX_PARTICLES; n++) {
-          const ci = (i + n) * 3
-          const colors = (particlesRef.current?.geometry.attributes.color as THREE.BufferAttribute)?.array
-          if (colors instanceof Float32Array) {
-            colors[ci] = r
-            colors[ci + 1] = g
-            colors[ci + 2] = b
-          }
-        }
-        const pts = particlesRef.current
-        if (pts) {
-          pts.visible = true
-          pts.geometry.attributes.position.needsUpdate = true
-          pts.geometry.attributes.color.needsUpdate = true
-        }
-        return
-      }
-    }
-  }, [])
-
-  const animate = useCallback(() => {
-    rafRef.current = requestAnimationFrame(animate)
-
-    const renderer = rendererRef.current
-    const scene = sceneRef.current
-    const camera = cameraRef.current
-    const clock = clockRef.current
-    if (!renderer || !scene || !camera || !clock) return
-
-    const delta = clock.getDelta()
-    const state = gameStateRef.current
-    const playerState = playerStateRef.current
-    const data = gameDataRef.current
-
-    if (state === 'playing' && playerRef.current) {
-      const player = playerRef.current
-      const dt = delta
-
-      // 更新速度（逐步增加，速度道具额外加速）
-      const speedBoost = data.powerupStates.speed > 0 ? 1.4 : 1
-      data.speed = Math.min(data.speed + CONFIG.SPEED_INCREMENT * dt * speedBoost, CONFIG.MAX_SPEED * 1.3)
-      const moveDistance = data.speed * dt
-
-      // 更新分数
-      data.distance += moveDistance
-      const doubleMult = data.powerupStates.doubleScore > 0 ? 2 : 1
-      data.score += CONFIG.BASE_SCORE_PER_SECOND * dt * doubleMult
-
-      // 更新道具计时
-      if (data.powerupStates.shield > 0) data.powerupStates.shield -= dt
-      if (data.powerupStates.magnet > 0) data.powerupStates.magnet -= dt
-      if (data.powerupStates.doubleScore > 0) data.powerupStates.doubleScore -= dt
-      if (data.powerupStates.speed > 0) data.powerupStates.speed -= dt
-
-      // 玩家横向移动（平滑插值，调高系数让转向更跟手）
-      player.position.x += (playerState.targetX - player.position.x) * 0.3
-
-      // 跳跃物理
-      if (playerState.isJumping) {
-        playerState.velocityY -= CONFIG.GRAVITY * dt
-        playerState.y += playerState.velocityY * dt
-        if (playerState.y <= 0) {
-          playerState.y = 0
-          playerState.velocityY = 0
-          playerState.isJumping = false
-          // 落地后若曾按下蹲伏，立即触发滑铲
-          if (playerState.pendingSlide) {
-            playerState.pendingSlide = false
-            playerState.isSliding = true
-            playerState.slideTimer = CONFIG.SLIDE_DURATION
-            player.scale.y = 0.5
-            player.position.y = 0
-            gameAudio.play('click')
-          }
-        }
-      }
-      player.position.y = playerState.y
-
-      // 滑铲计时
-      if (playerState.isSliding) {
-        playerState.slideTimer -= dt
-        if (playerState.slideTimer <= 0) {
-          playerState.isSliding = false
-          player.scale.y = 1
-          player.position.y = 0
-        }
-      }
-
-      // 腿部摆动动画
-      playerState.legPhase += dt * data.speed * 0.5
-      const legSwing = Math.sin(playerState.legPhase) * 0.3
-      if (player.children[2]) player.children[2].rotation.x = legSwing
-      if (player.children[3]) player.children[3].rotation.x = -legSwing
-      if (player.children[4]) player.children[4].rotation.x = -legSwing * 0.7
-      if (player.children[5]) player.children[5].rotation.x = legSwing * 0.7
-
-      // 护盾可见性
-      const shieldObj = player.getObjectByName('shield')
-      if (shieldObj) {
-        shieldObj.visible = data.powerupStates.shield > 0
-        if (data.powerupStates.shield > 0) {
-          shieldObj.rotation.y += dt * 3
-          shieldObj.rotation.x += dt * 2
-        }
-      }
-
-      // 连击计时器更新
-      if (data.comboTimer > 0) {
-        data.comboTimer -= dt
-        if (data.comboTimer <= 0) {
-          data.comboCount = 0
-          data.comboTimer = 0
-        }
-      }
-
-      // 粒子生命周期更新
-      {
-        const positions = particlePositionsRef.current
-        const life = particleLifeRef.current
-        let anyAlive = false
-        for (let i = 0; i < MAX_PARTICLES; i++) {
-          if (life[i] > 0) {
-            life[i] -= dt
-            const idx = i * 3
-            positions[idx + 1] += dt * 2 // 向上飘
-            positions[idx + 2] += moveDistance * 0.5 // 跟随场景移动
-            anyAlive = true
-          } else if (positions[i * 3 + 2] > -30) {
-            // 已死亡的粒子移到视野外
-            positions[i * 3 + 2] = -50
-          }
-        }
-        if (particlesRef.current) {
-          particlesRef.current.geometry.attributes.position.needsUpdate = true
-          particlesRef.current.visible = anyAlive
-        }
-      }
-
-      // 速度线效果 - 吃到加速道具后出现在角色后方的曲线拖尾
-      // 7条线跟随玩家历史路径，跳跃/下蹲/左右移动自动产生弯曲
-      {
-        const slGroup = speedLinesRef.current
-        if (slGroup) {
-          const ud = (slGroup as any).userData
-          const history = ud.history as Array<{ x: number; y: number; z: number; lane: number; jumping: boolean; sliding: boolean }>
-          const geos = ud.geos as THREE.BufferGeometry[]
-          const meshes = ud.meshes as THREE.Line[]
-          const speedActive = data.powerupStates.speed > 0 && gameStateRef.current === 'playing'
-          slGroup.visible = speedActive
-
-          // 记录玩家位置到历史（用于线条路径）
-          if (gameStateRef.current === 'playing') {
-            history.unshift({
-              x: player.position.x,
-              y: player.position.y,
-              z: player.position.z,
-              lane: playerState.lane,
-              jumping: !!playerState.isJumping,
-              sliding: !!playerState.isSliding,
-            })
-            if (history.length > ud.points + 10) history.length = ud.points + 10
-          }
-
-          if (speedActive) {
-            for (let l = 0; l < ud.count; l++) {
-              const geo = geos[l]
-              const pos = geo.attributes.position.array as Float32Array
-              const col = geo.attributes.color.array as Float32Array
-              const line = meshes[l]
-              line.visible = true
-
-              // 每条线有不同的横向/纵向偏移，形成 "一束" 速度线
-              const offsetX = (l - ud.count / 2) * 0.22
-              const offsetY = (l - ud.count / 2) * 0.15
-              const offsetZ = l * 0.08
-
-              for (let p = 0; p < ud.points; p++) {
-                const i3 = p * 3
-                const t = 1 - p / ud.points // 0 = 最旧（尾端）, 1 = 最新（靠近玩家）
-
-                if (p < history.length) {
-                  const hp = history[p]
-                  // 基础位置 = 历史位置 + 线偏移 + 向后拉伸
-                  let px = hp.x + offsetX * (1 - t * 0.5)
-                  let py = hp.y + 0.8 + offsetY
-                  // Z 向后拉伸：尾端拉得更远，营造速度线延伸感
-                  const stretchFactor = (1 - t) * 4.5 // t=1(新)拉伸0, t=0(尾)拉伸4.5
-                  let pz = hp.z + 0.3 + offsetZ * 3 + stretchFactor
-
-                  // 跳跃时线条上扬弯曲
-                  if (hp.jumping) {
-                    py += (1 - t) * 0.8
-                    pz += (1 - t) * 0.3
-                  }
-                  // 下蹲时线条压低
-                  if (hp.sliding) {
-                    py -= (1 - t) * 0.5
-                  }
-
-                  pos[i3] = px
-                  pos[i3 + 1] = py
-                  pos[i3 + 2] = pz
-
-                  // 颜色：靠近玩家时明亮（白/浅蓝），尾端渐暗
-                  const r = 0.7 + t * 0.3
-                  const g = 0.8 + t * 0.2
-                  const b = 0.5 + t * 0.5
-                  col[i3] = r
-                  col[i3 + 1] = g
-                  col[i3 + 2] = b
-                } else {
-                  // 历史不够长，放在视野外
-                  pos[i3] = 0
-                  pos[i3 + 1] = -100
-                  pos[i3 + 2] = 1000
-                  col[i3] = 0
-                  col[i3 + 1] = 0
-                  col[i3 + 2] = 0
-                }
-              }
-              geo.attributes.position.needsUpdate = true
-              geo.attributes.color.needsUpdate = true
-            }
-          } else {
-            // 速度道具结束 → 清空历史并隐藏所有线
-            history.length = 0
-            for (const line of meshes) line.visible = false
-          }
-        }
-      }
-
-      // 移动障碍物 - 来回摆动
-      for (const obs of obstaclesRef.current) {
-        if (obs.userData.type === 'movingBarrier') {
-          const baseX = CONFIG.LANE_POSITIONS[obs.userData.lane]
-          obs.userData.movePhase += dt * (obs.userData.moveSpeed as number)
-          obs.position.x = baseX + Math.sin(obs.userData.movePhase) * (obs.userData.moveRange as number)
-        }
-        if (obs.userData.type === 'rollingBarrel') {
-          // 滚桶旋转
-          const child = obs.children[0]
-          if (child) child.rotation.x += dt * (data.speed * 2)
-        }
-      }
-
-      // 屏幕震动处理
-      if (data.screenShakeTimer > 0) {
-        data.screenShakeTimer -= dt
-        const intensity = (data.screenShakeTimer / CONFIG.SCREEN_SHAKE_DURATION) * CONFIG.SCREEN_SHAKE_INTENSITY
-        camera.position.x += (Math.random() - 0.5) * intensity
-        camera.position.y += (Math.random() - 0.5) * intensity * 0.5
-      }
-
-      // 跑道循环 - 确保道路在完全离开视野后才回收
-      for (const seg of trackSegmentsRef.current) {
-        seg.position.z += moveDistance
-        if (seg.position.z > CONFIG.TRACK_SEGMENT_LENGTH + 5) {
-          seg.position.z -= CONFIG.TRACK_SEGMENT_LENGTH * CONFIG.VISIBLE_SEGMENTS
-        }
-      }
-
-      // 城市环境循环 - 建筑和路灯
-      // 注意：使用索引循环避免 for...of 中替换数组元素导致漏处理
-      const citySegs = citySegmentsRef.current
-      for (let i = 0; i < citySegs.length; i++) {
-        const seg = citySegs[i]
-        seg.position.z += moveDistance
-        if (seg.position.z > CONFIG.TRACK_SEGMENT_LENGTH) {
-          // 旧段已飘到玩家身后，回收并在最远前方新建一段
-          scene.remove(seg)
-          const { group } = createCitySegment()
-          // 找到所有段中 z 最小（最远前方）的，新段放在它前面
-          // 用 Infinity 作为初始值，避免 0 干扰（前方都是负 z）
-          const minZ = citySegs.reduce(
-            (min, s) => (s.position.z < min ? s.position.z : min),
-            Infinity
-          )
-          group.position.z = minZ - CONFIG.TRACK_SEGMENT_LENGTH
-          scene.add(group)
-          citySegs[i] = group
-        }
-      }
-
-      // 障碍物移动与回收
-      for (let i = obstaclesRef.current.length - 1; i >= 0; i--) {
-        const obs = obstaclesRef.current[i]
-        obs.position.z += moveDistance
-
-        // 回收：障碍物整体越过摄像机后才移除
-        // 摄像机在 z=8，障碍物尾端 = center - length/2 需超过摄像机位置
-        const obsLen = (obs.userData.length as number) || 1
-        const despawnZ = 8 + obsLen / 2 + 2 // +2 缓冲确保完全离开视野
-        if (obs.position.z > despawnZ) {
-          scene.remove(obs)
-          obstaclesRef.current.splice(i, 1)
-          continue
-        }
-
-        // 碰撞检测（z 接近玩家时）
-        // 对于长物体（如列车），根据其长度扩大碰撞判定范围
-        const obsLength = (obs.userData.length as number) || 1
-        const collisionHalfRange = Math.max(2, obsLength / 2 + 0.5)
-        if (obs.position.z > -collisionHalfRange && obs.position.z < collisionHalfRange) {
-          if (checkCollision(obs)) {
-            // 护盾活跃 → 护盾破碎消失，不死亡
-            if (data.powerupStates.shield > 0) {
-              data.powerupStates.shield = 0
-              gameAudio.play('click')
-              spawnParticles(player.position.x, player.position.y + 0.8, player.position.z, 0x00aaff, 20)
-              scene.remove(obs)
-              obstaclesRef.current.splice(i, 1)
-              continue
-            }
-            triggerDeath()
-            return
-          }
-        }
-      }
-
-      // 金币移动与收集
-      for (let i = coinsRef.current.length - 1; i >= 0; i--) {
-        const coin = coinsRef.current[i]
-        coin.position.z += moveDistance
-        coin.rotation.x += dt * 5
-
-        // 磁铁效果
-        if (data.powerupStates.magnet > 0) {
-          const dx = player.position.x - coin.position.x
-          const dy = (playerState.y + 0.8) - coin.position.y
-          const dz = -coin.position.z
-          const dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
-          if (dist < CONFIG.MAGNET_RANGE && dist > 0.1) {
-            coin.position.x += dx / dist * moveDistance * 2
-            coin.position.y += dy / dist * moveDistance * 2
-            coin.position.z += dz / dist * moveDistance * 2
-          }
-        }
-
-        if (coin.position.z > 5) {
-          scene.remove(coin)
-          coinsRef.current.splice(i, 1)
-          continue
-        }
-
-        // 收集检测
-        const dx = coin.position.x - player.position.x
-        const dy = coin.position.y - (playerState.y + 0.8)
-        const dz = coin.position.z
-        if (Math.abs(dx) < 0.6 && Math.abs(dy) < 0.8 && Math.abs(dz) < 0.8) {
-          scene.remove(coin)
-          coinsRef.current.splice(i, 1)
-          const val = CONFIG.COIN_VALUE * doubleMult
-          data.score += val
-          data.coinCount++
-          // 连击计数
-          data.comboCount++
-          data.comboTimer = 0.8
-          // 金币粒子
-          spawnParticles(coin.position.x, coin.position.y, coin.position.z, 0xffd700, 8)
-          gameAudio.play('coin')
-        }
-      }
-
-      // 道具移动与收集
-      for (let i = powerupsRef.current.length - 1; i >= 0; i--) {
-        const pw = powerupsRef.current[i]
-        pw.position.z += moveDistance
-        pw.rotation.y += dt * 2
-
-        if (pw.position.z > 5) {
-          scene.remove(pw)
-          powerupsRef.current.splice(i, 1)
-          continue
-        }
-
-        const dx = pw.position.x - player.position.x
-        const dy = pw.position.y - (playerState.y + 0.8)
-        const dz = pw.position.z
-        if (Math.abs(dx) < 0.7 && Math.abs(dy) < 1 && Math.abs(dz) < 0.8) {
-          const type = pw.userData.powerupType
-          if (type === 'shield') {
-            data.powerupStates.shield = CONFIG.SHIELD_DURATION
-            gameAudio.play('shield')
-            onPowerupPickup?.('shield')
-          }
-          if (type === 'magnet') {
-            data.powerupStates.magnet = CONFIG.POWERUP_DURATION
-            gameAudio.play('magnet')
-            onPowerupPickup?.('magnet')
-          }
-          if (type === 'double') {
-            data.powerupStates.doubleScore = CONFIG.POWERUP_DURATION
-            gameAudio.play('double')
-            onPowerupPickup?.('double')
-          }
-          if (type === 'speed') {
-            data.powerupStates.speed = CONFIG.SPEED_BOOST_DURATION
-            gameAudio.play('magnet')
-            onPowerupPickup?.('speed')
-          }
-          scene.remove(pw)
-          powerupsRef.current.splice(i, 1)
-        }
-      }
-
-      // 生成新实体
-      data.spawnTimer -= dt
-      if (data.spawnTimer <= 0) {
-        data.spawnTimer = CONFIG.SPAWN_INTERVAL - data.speed * 0.02
-        // 障碍物从远处生成（与城市段同距离），让玩家看到它们从远方接近
-        // 城市段最远端约 z=-145，障碍物生成在 z=-100 ~ -130 区间
-        const spawnZ = -100 - Math.random() * 30
-        spawnObstacle(spawnZ)
-        if (Math.random() < 0.7) spawnCoins(spawnZ - 5)
-        if (Math.random() < 0.25) spawnPowerup(spawnZ - 8)
-      }
-
-      // 相机跟随 + 动态FOV增强速度感
-      const targetCamX = player.position.x * 0.3
-      camera.position.x += (targetCamX - camera.position.x) * 0.1
-      camera.lookAt(player.position.x * 0.2, 1, -5)
-
-      // 动态FOV: 速度越快视野越宽，但限制在 78° 避免过度拉伸
-      if (state === 'playing') {
-        const speedRatio = (data.speed - CONFIG.PLAYER_START_SPEED) / (CONFIG.MAX_SPEED - CONFIG.PLAYER_START_SPEED)
-        const targetFov = 65 + speedRatio * 13 // 65° ~ 78°
-        camera.fov += (targetFov - camera.fov) * 0.05
-        camera.updateProjectionMatrix()
-      } else {
-        if (camera.fov > 65) {
-          camera.fov += (65 - camera.fov) * 0.02
-          camera.updateProjectionMatrix()
-        }
-      }
-
-      // 通知外部更新
-      onStatsUpdate?.({
-        score: Math.floor(data.score),
-        distance: Math.floor(data.distance),
-        speed: data.speed,
-        coins: data.coinCount,
-        combo: data.comboCount,
-        powerups: { ...data.powerupStates },
-      })
-    } else if (state === 'dying' && playerRef.current) {
-      // 死亡动画：玩家旋转缩小 + 相机抖动
-      const player = playerRef.current
-      const dt = delta
-
-      // 玩家旋转并缩小
-      player.rotation.z += dt * 8 // 快速旋转
-      const targetScale = 0.1
-      player.scale.x += (targetScale - player.scale.x) * dt * 5
-      player.scale.y += (targetScale - player.scale.y) * dt * 5
-      player.scale.z += (targetScale - player.scale.z) * dt * 5
-      player.position.y += dt * 3 // 向上飞起
-
-      // 相机抖动
-      camera.position.x = (Math.random() - 0.5) * 0.5
-      camera.position.y = 4.5 + (Math.random() - 0.5) * 0.3
-    } else {
-      // 非游戏中，清空实体
-      if (state === 'ready' && playerRef.current) {
-        // 清理所有动态实体
-        for (const obs of obstaclesRef.current) scene.remove(obs)
-        for (const c of coinsRef.current) scene.remove(c)
-        for (const p of powerupsRef.current) scene.remove(p)
-        obstaclesRef.current = []
-        coinsRef.current = []
-        powerupsRef.current = []
-
-        // 清空速度线 - 隐藏所有线并清空历史
-        const slGroup = speedLinesRef.current
-        if (slGroup) {
-          const ud = (slGroup as any).userData
-          ud.history.length = 0
-          for (const line of ud.meshes) line.visible = false
-          slGroup.visible = false
-        }
-
-        // 重置城市段位置 - 重新分布在玩家前方
-        for (let i = 0; i < citySegmentsRef.current.length; i++) {
-          citySegmentsRef.current[i].position.z = -i * CONFIG.TRACK_SEGMENT_LENGTH
-        }
-
-        // 重置玩家
-        playerState.lane = 1
-        playerState.targetX = 0
-        playerState.y = 0
-        playerState.velocityY = 0
-        playerState.isJumping = false
-        playerState.isSliding = false
-        playerState.pendingSlide = false
-        // 完整重置死亡动画带来的形变
-        playerRef.current.scale.set(1, 1, 1)
-        playerRef.current.rotation.set(0, 0, 0)
-        playerRef.current.position.set(0, 0, 0)
-
-        // 重置数据
-        data.score = 0
-        data.distance = 0
-        data.speed = CONFIG.PLAYER_START_SPEED
-        data.coinCount = 0
-        data.spawnTimer = 0
-        data.powerupStates = { shield: 0, magnet: 0, doubleScore: 0, speed: 0 }
-        data.screenShakeTimer = 0
-        data.comboCount = 0
-        data.comboTimer = 0
-
-        // 重置相机
-        camera.position.set(0, 4.5, 8)
-        camera.lookAt(0, 1, -5)
-      }
-    }
-
-    // Bloom 轻度调整
-    const bloomPass = bloomPassRef.current
-    if (bloomPass) {
-      if (state === 'playing') {
-        const speedRatio = (data.speed - CONFIG.PLAYER_START_SPEED) / (CONFIG.MAX_SPEED - CONFIG.PLAYER_START_SPEED)
-        bloomPass.strength = 0.3 + speedRatio * 0.15
-      } else {
-        bloomPass.strength = 0.3
-      }
-    }
-
-    const composer = composerRef.current
-    if (composer) {
-      composer.render()
-    } else {
-      renderer.render(scene, camera)
-    }
-  }, [checkCollision, spawnObstacle, spawnCoins, spawnPowerup, onStatsUpdate, onPowerupPickup])
-
-  // ==================== 游戏状态变更 ====================
-  const startGame = useCallback(() => {
-    gameStateRef.current = 'playing'
-    setGameState('playing')
-    onGameStateChange?.('playing')
-    gameAudio.init()
-    gameAudio.resume()
-    gameAudio.startBGM()
-  }, [onGameStateChange])
-
-  const deathTimerRef = useRef<number | null>(null)
-
-  const triggerDeath = useCallback(() => {
-    gameStateRef.current = 'dying'
-    setGameState('dying')
-    gameAudio.stopBGM()
-    gameAudio.play('hit')
-    // 触发屏幕震动
-    gameDataRef.current.screenShakeTimer = CONFIG.SCREEN_SHAKE_DURATION
-    deathTimerRef.current = window.setTimeout(() => {
-      gameAudio.play('gameover')
-      gameStateRef.current = 'gameover'
-      setGameState('gameover')
-      onGameStateChange?.('gameover')
-      deathTimerRef.current = null
-    }, 1000)
-  }, [onGameStateChange])
-
-  const gameOver = useCallback(() => {
-    // 保留用于兼容，实际通过 triggerDeath 触发
-    if (deathTimerRef.current === null) {
-      gameStateRef.current = 'gameover'
-      setGameState('gameover')
-      onGameStateChange?.('gameover')
-      gameAudio.stopBGM()
-      gameAudio.play('hit')
-      setTimeout(() => gameAudio.play('gameover'), 300)
-    }
-  }, [onGameStateChange])
-
-  const resetToReady = useCallback(() => {
-    // 清除死亡定时器
-    if (deathTimerRef.current !== null) {
-      clearTimeout(deathTimerRef.current)
-      deathTimerRef.current = null
-    }
-
-    gameStateRef.current = 'ready'
-    setGameState('ready')
-    onGameStateChange?.('ready')
-
-    const scene = sceneRef.current
-    const camera = cameraRef.current
-    if (!scene || !camera) return
-
-    // 同步清理所有实体，确保重置后场景干净
-    for (const obs of obstaclesRef.current) scene.remove(obs)
-    for (const c of coinsRef.current) scene.remove(c)
-    for (const p of powerupsRef.current) scene.remove(p)
-    obstaclesRef.current = []
-    coinsRef.current = []
-    powerupsRef.current = []
-
-    // 重置城市段位置
-    for (let i = 0; i < citySegmentsRef.current.length; i++) {
-      citySegmentsRef.current[i].position.z = -i * CONFIG.TRACK_SEGMENT_LENGTH
-    }
-
-    // 重置玩家
-    const ps = playerStateRef.current
-    ps.lane = 1
-    ps.targetX = 0
-    ps.y = 0
-    ps.velocityY = 0
-    ps.isJumping = false
-    ps.isSliding = false
-    ps.pendingSlide = false
-    if (playerRef.current) {
-      // 完整重置死亡动画带来的形变
-      playerRef.current.scale.set(1, 1, 1)
-      playerRef.current.rotation.set(0, 0, 0)
-      playerRef.current.position.set(0, 0, 0)
-    }
-
-    // 重置数据
-    const data = gameDataRef.current
-    data.score = 0
-    data.distance = 0
-    data.speed = CONFIG.PLAYER_START_SPEED
-    data.coinCount = 0
-    data.spawnTimer = 0
-    data.powerupStates = { shield: 0, magnet: 0, doubleScore: 0, speed: 0 }
-    data.screenShakeTimer = 0
-    data.comboCount = 0
-    data.comboTimer = 0
-
-    // 重置相机
-    camera.position.set(0, 4.5, 8)
-    camera.lookAt(0, 1, -5)
-  }, [onGameStateChange])
-
-  // 暴露方法给父组件
-  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const game = new RunnerGame(el, {
+      onState: (s) => cbRef.current.onGameStateChange?.(s),
+      onStats: (s) => cbRef.current.onStatsUpdate?.(s),
+      onPowerup: (t) => cbRef.current.onPowerupPickup?.(t),
+    })
     ;(window as any).__subwaySurfer = {
-      start: startGame,
-      reset: resetToReady,
-      gameOver,
+      start: () => game.start(),
+      reset: () => game.reset(),
+      gameOver: () => game.gameOver(),
     }
-  }, [startGame, resetToReady, gameOver])
-
-  // 初始化
-  useEffect(() => {
-    initGame()
     return () => {
-      cleanupRef.current?.()
+      delete (window as any).__subwaySurfer
+      game.dispose()
     }
-  }, [initGame])
+  }, [])
 
-  return (
-    <div
-      ref={containerRef}
-      className="w-full h-full"
-      style={{ touchAction: 'none' }}
-    />
-  )
+  return <div ref={containerRef} className="w-full h-full" style={{ touchAction: 'none' }} />
 }

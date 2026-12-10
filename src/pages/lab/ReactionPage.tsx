@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react'
 import { useI18n } from '@/context/I18nContext'
 import { useAuth } from '@/context/AuthContext'
 import { LabLayout } from './LabLayout'
@@ -46,6 +46,18 @@ export default function ReactionPage() {
     }
   }, [])
 
+  // 关键：只有在绿色信号真正绘制到屏幕后才开始计时。
+  // 之前是在 setGameState('ready') 的同一时刻取时间戳，而 React 渲染 + 浏览器绘制
+  // 还需要额外的时间，用户此时根本看不到绿色，这部分延迟会被错误地算进反应时间。
+  useLayoutEffect(() => {
+    if (gameState !== 'ready') return
+    startTimeRef.current = 0
+    const raf = requestAnimationFrame(() => {
+      startTimeRef.current = performance.now()
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [gameState])
+
   const startGame = () => {
     setGameState('waiting')
     setRounds([])
@@ -56,7 +68,6 @@ export default function ReactionPage() {
     const waitTime = Math.random() * 2000 + 1000
     timeoutRef.current = window.setTimeout(() => {
       setGameState('ready')
-      startTimeRef.current = performance.now()
     }, waitTime)
   }
 
@@ -70,6 +81,8 @@ export default function ReactionPage() {
       }
       setGameState('early')
     } else if (gameState === 'ready') {
+      // 绿色信号还没绘制完成（同一帧内）就不记录，避免出现 0ms 的无效成绩
+      if (!startTimeRef.current) return
       // Calculate reaction time
       const time = Math.round(performance.now() - startTimeRef.current)
       setReactionTime(time)
@@ -91,7 +104,6 @@ export default function ReactionPage() {
         const waitTime = Math.random() * 2000 + 1000
         timeoutRef.current = window.setTimeout(() => {
           setGameState('ready')
-          startTimeRef.current = performance.now()
         }, waitTime)
       }
 
@@ -176,8 +188,8 @@ export default function ReactionPage() {
       <div className="space-y-6">
         {/* Game Area */}
         <div
-          onClick={handleClick}
-          className={`relative w-full h-64 sm:h-80 rounded-xl cursor-pointer transition-colors duration-300 ${getBackgroundColor()} flex items-center justify-center overflow-hidden select-none`}
+          onPointerDown={handleClick}
+          className={`relative w-full h-64 sm:h-80 rounded-xl cursor-pointer ${getBackgroundColor()} flex items-center justify-center overflow-hidden select-none`}
           ref={particleRef}
         >
           <div className="text-center text-white">

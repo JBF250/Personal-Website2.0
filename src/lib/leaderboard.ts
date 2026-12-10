@@ -1,6 +1,6 @@
 import { supabase } from '@/lib/supabase'
 
-export type GameType = '2048' | 'reaction' | '3drunner'
+export type GameType = '2048' | 'reaction' | '3drunner' | 'aimtrainer'
 
 export interface LeaderboardEntry {
   id: string

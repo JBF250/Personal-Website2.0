@@ -1,9 +1,14 @@
 import { useState, useEffect } from 'react'
-import { Plus, Edit2, Trash2, Image, X, ArrowLeft, ThumbsUp, MessageCircle, User } from 'lucide-react'
+import { Plus, Edit2, Trash2, Image, X, ArrowLeft, ThumbsUp, MessageCircle, User, Paperclip, FileText } from 'lucide-react'
 import { useAuth } from '@/context/AuthContext'
 import { useI18n } from '@/context/I18nContext'
-import { supabase, type CommunityPost } from '@/lib/supabase'
+import { supabase, type CommunityPost, type PostFile } from '@/lib/supabase'
 import { loadCommunityPosts, invalidateCommunityPosts } from '@/lib/siteData'
+import {
+  MAX_FILES_TOTAL_SIZE,
+  formatFileSize,
+  uploadPostFiles,
+} from '@/lib/postFiles'
 import gainianPosts from '@/lib/gainianPosts'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import Avatar from '@/components/Avatar'
@@ -32,6 +37,9 @@ export default function Blog() {
   const [newPost, setNewPost] = useState({ title: '', content: '' })
   const [uploadingImages, setUploadingImages] = useState(false)
   const [postImages, setPostImages] = useState<string[]>([])
+  const [postFiles, setPostFiles] = useState<PostFile[]>([])
+  const [uploadingFiles, setUploadingFiles] = useState(false)
+  const [fileError, setFileError] = useState('')
   const { user, emailConfirmed } = useAuth()
   const { t, lang } = useI18n()
   const navigate = useNavigate()
@@ -145,13 +153,14 @@ export default function Blog() {
         title: newPost.title,
         content: newPost.content,
         images: postImages,
+        files: postFiles,
         author_display_name: user.display_name || user.username,
         author_avatar_url: user.avatar_url
       })
       
       setShowCreateModal(false)
       setNewPost({ title: '', content: '' })
-      setPostImages([])
+      resetAttachments()
       invalidateCommunityPosts()
       fetchCommunityPosts(true)
     } catch (error) {
@@ -172,6 +181,7 @@ export default function Blog() {
           title: newPost.title,
           content: newPost.content,
           images: postImages,
+          files: postFiles,
           author_display_name: user.display_name || user.username,
           author_avatar_url: user.avatar_url
         })
@@ -180,7 +190,7 @@ export default function Blog() {
       setShowEditModal(false)
       setEditingPost(null)
       setNewPost({ title: '', content: '' })
-      setPostImages([])
+      resetAttachments()
       invalidateCommunityPosts()
       fetchCommunityPosts(true)
     } catch (error) {
@@ -230,12 +240,127 @@ export default function Blog() {
     }
   }
 
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = e.target.files
+    e.target.value = '' // 允许重复选择同一个文件
+    if (!selected || selected.length === 0 || !user) return
+    if (!emailConfirmed) return
+
+    const incoming = Array.from(selected)
+    const currentTotal = postFiles.reduce((sum, f) => sum + f.size, 0)
+    const incomingTotal = incoming.reduce((sum, f) => sum + f.size, 0)
+
+    if (currentTotal + incomingTotal > MAX_FILES_TOTAL_SIZE) {
+      setFileError(t('blog.filesTooLarge', { size: formatFileSize(MAX_FILES_TOTAL_SIZE) }))
+      return
+    }
+
+    setFileError('')
+    setUploadingFiles(true)
+    try {
+      const uploaded = await uploadPostFiles(incoming, user.id)
+      setPostFiles((prev) => [...prev, ...uploaded])
+    } catch (error) {
+      console.error('Failed to upload files:', error)
+      setFileError(t('blog.fileUploadFailed'))
+    } finally {
+      setUploadingFiles(false)
+    }
+  }
+
   const openEditModal = (post: CommunityPost) => {
     setEditingPost(post)
     setNewPost({ title: post.title, content: post.content })
     setPostImages(post.images || [])
+    setPostFiles(post.files || [])
+    setFileError('')
     setShowEditModal(true)
   }
+
+  const resetAttachments = () => {
+    setPostImages([])
+    setPostFiles([])
+    setFileError('')
+  }
+
+  // 新建 / 编辑弹窗共用的附件编辑区（图片 + 小文件）
+  const renderAttachmentEditor = () => (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-3">
+        <label className="flex items-center gap-2 px-4 py-2 bg-theme-tertiary text-theme-on-surface rounded-lg cursor-pointer hover:bg-theme-hover transition-colors">
+          <Image className="w-5 h-5" />
+          <span>{t('blog.uploadImage')}</span>
+          <input
+            type="file"
+            multiple
+            accept="image/*"
+            onChange={handleImageUpload}
+            className="hidden"
+          />
+        </label>
+        <label className="flex items-center gap-2 px-4 py-2 bg-theme-tertiary text-theme-on-surface rounded-lg cursor-pointer hover:bg-theme-hover transition-colors">
+          <Paperclip className="w-5 h-5" />
+          <span>{uploadingFiles ? t('blog.uploading') : t('blog.uploadFile')}</span>
+          <input type="file" multiple onChange={handleFileUpload} className="hidden" />
+        </label>
+        <span className="text-theme-secondary text-xs">
+          {t('blog.filesHint', { size: formatFileSize(MAX_FILES_TOTAL_SIZE) })}
+        </span>
+      </div>
+
+      {fileError && <p className="text-red-400 text-sm">{fileError}</p>}
+
+      {postImages.length > 0 && (
+        <div className="flex flex-wrap gap-3">
+          {postImages.map((img, index) => (
+            <div key={`${img}-${index}`} className="relative">
+              <img
+                src={img}
+                alt={`Uploaded ${index + 1}`}
+                className="w-20 h-20 object-cover rounded-lg"
+                onError={(e) => {
+                  ;(e.target as HTMLImageElement).style.opacity = '0.5'
+                }}
+              />
+              <button
+                onClick={() => setPostImages((prev) => prev.filter((_, i) => i !== index))}
+                className="absolute -top-2 -right-2 w-6 h-6 bg-red-500 rounded-full flex items-center justify-center text-white text-xs"
+                aria-label={t('blog.removeFile')}
+              >
+                X
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {postFiles.length > 0 && (
+        <ul className="space-y-2">
+          {postFiles.map((file, index) => (
+            <li
+              key={`${file.url}-${index}`}
+              className="flex items-center gap-3 rounded-lg bg-theme-tertiary px-3 py-2"
+            >
+              <FileText className="w-4 h-4 text-theme-secondary shrink-0" />
+              <span className="flex-1 min-w-0 truncate text-sm text-theme-on-surface">
+                {file.name}
+              </span>
+              <span className="text-xs text-theme-secondary shrink-0">
+                {formatFileSize(file.size)}
+              </span>
+              <button
+                onClick={() => setPostFiles((prev) => prev.filter((_, i) => i !== index))}
+                className="text-theme-secondary hover:text-red-400 transition-colors shrink-0"
+                aria-label={t('blog.removeFile')}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
 
   return (
     <div className="min-h-screen bg-theme-primary">
@@ -528,7 +653,7 @@ export default function Blog() {
             <div className="flex justify-between items-center p-6 border-b border-theme-color">
               <h2 className="font-display font-bold text-xl text-theme-on-surface">{t('blog.newPost')}</h2>
               <button
-                onClick={() => { setShowCreateModal(false); setNewPost({ title: '', content: '' }); setPostImages([]) }}
+                onClick={() => { setShowCreateModal(false); setNewPost({ title: '', content: '' }); resetAttachments() }}
                 className="text-theme-secondary hover:text-theme-primary transition-colors"
               >
                 <X className="w-6 h-6" />
@@ -549,53 +674,18 @@ export default function Blog() {
                 rows={8}
                 className="w-full px-4 py-3 bg-theme-tertiary border border-theme-color rounded-xl text-theme-on-surface placeholder-theme-secondary focus:outline-none focus:border-primary resize-none"
               />
-              <div className="flex items-center gap-4">
-                <label className="flex items-center gap-2 px-4 py-2 bg-theme-tertiary text-theme-on-surface rounded-lg cursor-pointer hover:bg-theme-hover transition-colors">
-                  <Image className="w-5 h-5" />
-                  <span>上传图片</span>
-                  <input
-                    type="file"
-                    multiple
-                    accept="image/*"
-                    onChange={handleImageUpload}
-                    className="hidden"
-                  />
-                </label>
-                {postImages.length > 0 && (
-                  <span className="text-theme-secondary text-sm">{postImages.length} 张图片</span>
-                )}
-              </div>
-              {postImages.map((img, index) => (
-                <div key={index} className="relative inline-block mr-2">
-                  <img 
-                    src={img} 
-                    alt={`Uploaded ${index}`} 
-                    crossOrigin="anonymous"
-                    className="w-20 h-20 object-cover rounded-lg"
-                    onError={(e) => {
-                      console.warn('Blog preview image failed to load:', img)
-                      ;(e.target as HTMLImageElement).style.opacity = '0.5'
-                    }}
-                  />
-                  <button
-                    onClick={() => setPostImages(prev => prev.filter((_, i) => i !== index))}
-                    className="absolute -top-2 -right-2 w-6 h-6 bg-red-500 rounded-full flex items-center justify-center text-white text-xs"
-                  >
-                    X
-                  </button>
-                </div>
-              ))}
+              {renderAttachmentEditor()}
             </div>
             <div className="p-6 border-t border-theme-color flex justify-end gap-4">
               <button
-                onClick={() => { setShowCreateModal(false); setNewPost({ title: '', content: '' }); setPostImages([]) }}
+                onClick={() => { setShowCreateModal(false); setNewPost({ title: '', content: '' }); resetAttachments() }}
                 className="px-6 py-3 bg-theme-tertiary text-theme-on-surface rounded-xl hover:bg-theme-hover transition-colors"
               >
                 {t('blog.cancel')}
               </button>
               <button
                 onClick={handleCreatePost}
-                disabled={uploadingImages || !newPost.title.trim() || !newPost.content.trim()}
+                disabled={uploadingImages || uploadingFiles || !newPost.title.trim() || !newPost.content.trim()}
                 className="px-6 py-3 bg-gradient-primary btn-primary-text rounded-xl hover:opacity-90 transition-opacity disabled:opacity-50"
               >
                 {uploadingImages ? t('blog.submit') + '...' : t('blog.submit')}
@@ -611,7 +701,7 @@ export default function Blog() {
             <div className="flex justify-between items-center p-6 border-b border-theme-color">
               <h2 className="font-display font-bold text-xl text-theme-on-surface">{t('blog.edit')}</h2>
               <button
-                onClick={() => { setShowEditModal(false); setEditingPost(null); setNewPost({ title: '', content: '' }); setPostImages([]) }}
+                onClick={() => { setShowEditModal(false); setEditingPost(null); setNewPost({ title: '', content: '' }); resetAttachments() }}
                 className="text-theme-secondary hover:text-theme-primary transition-colors"
               >
                 <X className="w-6 h-6" />
@@ -632,50 +722,18 @@ export default function Blog() {
                 rows={8}
                 className="w-full px-4 py-3 bg-theme-tertiary border border-theme-color rounded-xl text-theme-on-surface placeholder-theme-secondary focus:outline-none focus:border-primary resize-none"
               />
-              <div className="flex items-center gap-4">
-                <label className="flex items-center gap-2 px-4 py-2 bg-theme-tertiary text-theme-on-surface rounded-lg cursor-pointer hover:bg-theme-hover transition-colors">
-                  <Image className="w-5 h-5" />
-                  <span>上传图片</span>
-                  <input
-                    type="file"
-                    multiple
-                    accept="image/*"
-                    onChange={handleImageUpload}
-                    className="hidden"
-                  />
-                </label>
-              </div>
-              {postImages.map((img, index) => (
-                <div key={index} className="relative inline-block mr-2">
-                  <img 
-                    src={img} 
-                    alt={`Uploaded ${index}`} 
-                    crossOrigin="anonymous"
-                    className="w-20 h-20 object-cover rounded-lg"
-                    onError={(e) => {
-                      console.warn('Blog preview image failed to load:', img)
-                      ;(e.target as HTMLImageElement).style.opacity = '0.5'
-                    }}
-                  />
-                  <button
-                    onClick={() => setPostImages(prev => prev.filter((_, i) => i !== index))}
-                    className="absolute -top-2 -right-2 w-6 h-6 bg-red-500 rounded-full flex items-center justify-center text-white text-xs"
-                  >
-                    X
-                  </button>
-                </div>
-              ))}
+              {renderAttachmentEditor()}
             </div>
             <div className="p-6 border-t border-theme-color flex justify-end gap-4">
               <button
-                onClick={() => { setShowEditModal(false); setEditingPost(null); setNewPost({ title: '', content: '' }); setPostImages([]) }}
+                onClick={() => { setShowEditModal(false); setEditingPost(null); setNewPost({ title: '', content: '' }); resetAttachments() }}
                 className="px-6 py-3 bg-theme-tertiary text-theme-on-surface rounded-xl hover:bg-theme-hover transition-colors"
               >
                 {t('blog.cancel')}
               </button>
               <button
                 onClick={handleUpdatePost}
-                disabled={!newPost.title.trim() || !newPost.content.trim()}
+                disabled={uploadingImages || uploadingFiles || !newPost.title.trim() || !newPost.content.trim()}
                 className="px-6 py-3 bg-gradient-primary btn-primary-text rounded-xl hover:opacity-90 transition-opacity disabled:opacity-50"
               >
                 {t('blog.update')}
