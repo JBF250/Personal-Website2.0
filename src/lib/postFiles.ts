@@ -17,6 +17,24 @@ export function getFileDownloadUrl(file: PostFile): string {
 }
 
 /**
+ * Supabase Storage 的 object key 只接受 ASCII 字符，中文/空格等会返回
+ * "Invalid key"，所以存储路径用净化后的名字，展示名仍保留原始文件名。
+ */
+function buildStoragePath(file: File, userId: string): string {
+  const dot = file.name.lastIndexOf('.')
+  const ext = (dot > 0 ? file.name.slice(dot + 1) : '')
+    .replace(/[^A-Za-z0-9]/g, '')
+    .slice(0, 12)
+  const base =
+    (dot > 0 ? file.name.slice(0, dot) : file.name)
+      .replace(/[^A-Za-z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 40) || 'file'
+  const unique = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+  return `files/${userId}_${unique}_${base}${ext ? `.${ext}` : ''}`
+}
+
+/**
  * 上传附件到 Supabase Storage（不走 R2）。
  * 与图片共用 blog-images 桶，放在 files/ 子目录下。
  */
@@ -24,13 +42,12 @@ export async function uploadPostFiles(files: File[], userId: string): Promise<Po
   const uploaded: PostFile[] = []
 
   for (const file of files) {
-    // 去掉存储路径里不安全的字符，保留中文和扩展名
-    const safeName = file.name.replace(/[\\/:*?"<>|#%]/g, '_').slice(-80)
-    const path = `files/${userId}_${Date.now()}_${safeName}`
+    const path = buildStoragePath(file, userId)
 
     const { error } = await supabase.storage.from('blog-images').upload(path, file, {
       cacheControl: '3600',
       upsert: false,
+      contentType: file.type || 'application/octet-stream',
     })
     if (error) throw error
 
