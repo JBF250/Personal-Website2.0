@@ -51,8 +51,8 @@ export default function GameDetail() {
     )
   }
 
-  const links = game.links ?? []
-  const updates = game.engineUpdates ?? []
+  const links: { type: string; url: string; code?: string }[] = game.links ?? []
+  const updates: { tech: string; from: string; to: string }[] = game.engineUpdates ?? []
   const hasLinks = links.length > 0
   const hasEngineUpdates = updates.length > 0
   const hasRail = hasLinks || hasEngineUpdates

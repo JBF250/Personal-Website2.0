@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import heroModelUrl from '../../assets/models/RobotExpressive.glb?url'
 import { gameAudio } from './GameAudioManager'
 
 export type GameState = 'ready' | 'playing' | 'dying' | 'gameover'
@@ -491,7 +492,7 @@ class RunnerGame {
     this.heroLoading = true
     const loader = new GLTFLoader()
     loader.load(
-      '/models/RobotExpressive.glb',
+      heroModelUrl,
       (gltf) => {
         if (this.disposed) return
         const model = gltf.scene

@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from '@/context/AuthContext'
 import { I18nProvider, useI18n, type Language } from '@/context/I18nContext'
 import { ThemeProvider, useTheme } from '@/context/ThemeContext'
 import { Layout } from '@/components/Layout'
+import AnnouncementModal from '@/components/AnnouncementModal'
 import Home from '@/pages/Home'
 import Blog from '@/pages/Blog'
 import BlogDetail from '@/pages/BlogDetail'
@@ -146,6 +147,7 @@ function AppContent() {
             <Route path="*" element={<Navigate to="/" />} />
           </Routes>
         </Layout>
+        <AnnouncementModal />
       </I18nProvider>
     </ThemeProvider>
   )

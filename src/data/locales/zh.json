@@ -206,6 +206,12 @@
     "requirementsLabel": "系统要求",
     "links": "相关链接"
   },
+  "announcement": {
+    "label": "临时公告",
+    "title": "课程作业文件下载",
+    "body": "两份 AutoCAD 作业文件已上传，可直接下载：",
+    "close": "关闭公告"
+  },
   "lab": {
     "title": "实验室",
     "subtitle": "探索有趣的在线工具和小游戏",

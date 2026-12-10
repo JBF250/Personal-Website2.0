@@ -206,6 +206,12 @@
     "requirementsLabel": "Requirements",
     "links": "Links"
   },
+  "announcement": {
+    "label": "Notice",
+    "title": "Coursework Files",
+    "body": "Two AutoCAD assignment files are now available to download:",
+    "close": "Close notice"
+  },
   "lab": {
     "title": "Lab",
     "subtitle": "Explore fun online tools and mini games",

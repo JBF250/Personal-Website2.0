@@ -1,6 +1,10 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react'
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import pistolModelUrl from '../../assets/models/ServicePistol.glb?url'
+import suppressorModelUrl from '../../assets/models/Suppressor.glb?url'
+import silencedShotUrl from '../../assets/audio/silenced-shot-2.mp3?url'
+import silencedCrackUrl from '../../assets/audio/silenced-shot-1.wav?url'
 
 export type AimMode = 'static' | 'moving' | 'precision'
 export type AimState = 'idle' | 'playing' | 'paused' | 'finished'
@@ -97,6 +101,8 @@ class Sfx {
   private master: GainNode | null = null
   private shaper: WaveShaperNode | null = null
   private reverb: ConvolverNode | null = null
+  private samples: Record<string, AudioBuffer> = {}
+  private samplesLoading = false
 
   ensure() {
     if (!this.ctx) {
@@ -152,6 +158,45 @@ class Sfx {
       }
     }
     if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => undefined)
+    this.loadSamples()
+  }
+
+  /** 加载 CC0 消音枪声素材（OpenGameArt / Freesound 公共领域） */
+  private loadSamples() {
+    const ctx = this.ctx
+    if (!ctx || this.samplesLoading) return
+    this.samplesLoading = true
+    const list: [string, string][] = [
+      ['shot', silencedShotUrl],
+      ['crack', silencedCrackUrl],
+    ]
+    for (const [key, url] of list) {
+      fetch(url)
+        .then((r) => r.arrayBuffer())
+        .then((buf) => ctx.decodeAudioData(buf))
+        .then((buffer) => {
+          this.samples[key] = buffer
+        })
+        .catch(() => undefined)
+    }
+  }
+
+  /** 播放素材，统一经过饱和与混响总线 */
+  private playSample(buf: AudioBuffer, t: number, rate: number, gain: number, wet: number) {
+    const ctx = this.ctx!
+    const src = ctx.createBufferSource()
+    src.buffer = buf
+    src.playbackRate.value = rate
+    const g = ctx.createGain()
+    g.gain.value = gain
+    src.connect(g)
+    g.connect(this.shaper ?? this.master!)
+    if (this.reverb) {
+      const send = ctx.createGain()
+      send.gain.value = wet
+      g.connect(send).connect(this.reverb)
+    }
+    src.start(t)
   }
 
   private get ready() {
@@ -218,19 +263,30 @@ class Sfx {
     osc.stop(t + dur + 0.02)
   }
 
-  /** 消音手枪：有力的低频闷响 + 枪口气流 + 机械回弹 + 室内尾音 */
+  /** 消音手枪：真实素材为主 + 低频冲击补强 + 套筒机械声 */
   shoot() {
     if (!this.ready) return
     const now = this.ctx!.currentTime + 0.001
-    // 低频冲击：消音器也会有的"闷响"，是力量感的主要来源
+    const shot = this.samples.shot
+    const crack = this.samples.crack
+
+    if (shot) {
+      this.playSample(shot, now, rand(0.94, 1.06), 0.95, 0.3)
+      // 素材本身偏干，补一层低频闷响增加力量
+      this.tone(now, 'sine', 145, 42, 0.16, 0.45, 0.22)
+      this.tone(now + 0.004, 'triangle', 92, 46, 0.11, 0.22, 0.16)
+      if (crack) this.playSample(crack, now + 0.002, rand(0.98, 1.04), 0.3, 0.12)
+      // 套筒回位
+      this.burst(now + 0.06, 0.04, 'bandpass', 2600, 2, 0.08, 0.18)
+      return
+    }
+
+    // 素材尚未解码完成时的合成兜底
     this.tone(now, 'sine', 150, 38, 0.17, 0.6, 0.25)
     this.tone(now + 0.004, 'triangle', 95, 45, 0.12, 0.28, 0.2)
-    // 枪口气流主体
     this.burst(now, 0.11, 'bandpass', 420, 0.7, 0.5, 0.3)
     this.burst(now + 0.002, 0.075, 'bandpass', 1300, 0.8, 0.42, 0.25)
-    // 消音器的高频泄压
     this.burst(now + 0.006, 0.04, 'highpass', 3600, 0.7, 0.22, 0.15)
-    // 击锤 / 套筒机械声
     this.tone(now + 0.01, 'square', 2400, 900, 0.03, 0.07, 0.1)
     this.burst(now + 0.05, 0.045, 'bandpass', 2600, 2, 0.08, 0.18)
   }
@@ -610,26 +666,9 @@ class AimGame {
     lampL.position.set(-10, 7, -10)
     const lampR = new THREE.PointLight(0xf472b6, 140, 40, 2)
     lampR.position.set(10, 7, -10)
-    this.scene.add(lampL, lampR)
-
-    // 灯具本体：发光球 + 吊杆
-    const bulbCyan = new THREE.MeshBasicMaterial({ color: 0x8be9ff })
-    const bulbPink = new THREE.MeshBasicMaterial({ color: 0xffa6d5 })
-    const stemMat = new THREE.MeshBasicMaterial({ color: 0x1c2b3a })
-    this.mats.push(bulbCyan, bulbPink, stemMat)
-    const bulbGeo = new THREE.SphereGeometry(0.16, 16, 12)
-    const stemGeo = new THREE.CylinderGeometry(0.02, 0.02, 1.8, 8)
-    this.geos.push(bulbGeo, stemGeo)
-    const addLamp = (x: number, y: number, z: number, mat: THREE.Material) => {
-      const bulb = new THREE.Mesh(bulbGeo, mat)
-      bulb.position.set(x, y, z)
-      const stem = new THREE.Mesh(stemGeo, stemMat)
-      stem.position.set(x, y + 0.9, z)
-      this.scene.add(bulb, stem)
-    }
-    addLamp(lampL.position.x, lampL.position.y, lampL.position.z, bulbCyan)
-    addLamp(lampR.position.x, lampR.position.y, lampR.position.z, bulbPink)
-    addLamp(0, 11, -22, bulbCyan)
+    const lampTop = new THREE.PointLight(0xeaf6ff, 120, 45, 2)
+    lampTop.position.set(0, 11, -22)
+    this.scene.add(lampL, lampR, lampTop)
 
     // 灰色网格墙体（不透明，网格纹理贴图而不是半透明线框）
     const gridCanvas = document.createElement('canvas')
@@ -865,8 +904,8 @@ class AimGame {
     this.gunLoading = true
     const loader = new GLTFLoader()
     Promise.all([
-      loader.loadAsync('/models/ServicePistol.glb'),
-      loader.loadAsync('/models/Suppressor.glb'),
+      loader.loadAsync(pistolModelUrl),
+      loader.loadAsync(suppressorModelUrl),
     ])
       .then(([pistol, suppressor]) => {
         if (this.disposed) return

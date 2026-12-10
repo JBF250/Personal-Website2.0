@@ -206,6 +206,12 @@
     "requirementsLabel": "動作環境",
     "links": "関連リンク"
   },
+  "announcement": {
+    "label": "お知らせ",
+    "title": "課題ファイルのダウンロード",
+    "body": "AutoCAD の課題ファイル2点をダウンロードできます：",
+    "close": "お知らせを閉じる"
+  },
   "lab": {
     "title": "ラボ",
     "subtitle": "楽しいオンラインツールとミニゲームを探索",
